@@ -316,9 +316,9 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	if !exists {
 		flags |= unix.O_CREAT | unix.O_EXCL
 	}
-	if wf.Trunc {
-		flags |= unix.O_TRUNC
-	}
+	// No O_TRUNC: the kernel would empty the file before requireServable
+	// sees that it is, say, a hard link to a file outside the rules. It is
+	// truncated below, once it has passed.
 	appendOnly := d.Granted != config.PermWrite
 	if appendOnly {
 		// The kernel places every write at the end of the file, so that
@@ -333,6 +333,12 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	if err := requireServable(f, need.String()); err != nil {
 		f.Close()
 		return nil, res, err
+	}
+	if wf.Trunc && exists {
+		if err := f.Truncate(0); err != nil {
+			f.Close()
+			return nil, res, readOnlyHint(err)
+		}
 	}
 	if !appendOnly {
 		return &plainWriter{f}, res, nil
