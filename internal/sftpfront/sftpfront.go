@@ -316,7 +316,7 @@ func (t *trackedFile) WriteAt(p []byte, off int64) (int, error) {
 	n, err := t.w.WriteAt(p, off)
 	t.written.Add(int64(n))
 	if err != nil {
-		t.s.log(t.s.event("write", "append", t.path, fsguard.Resolved{Real: t.real}, err))
+		t.s.log(t.s.event("write", t.writeOp.String(), t.path, fsguard.Resolved{Real: t.real}, err))
 		return n, clientError(err)
 	}
 	return n, nil
