@@ -8,25 +8,25 @@
 
 ## Åtgärdsstatus
 
-Granskningen gäller version `0.1.0-poc`. Tabellen visar läget efter två åtgärdsomgångar. Varje åtgärdat fynd har ett regressionstest som misslyckades före rättningen. Testerna listas i README under *Guarantees and their tests*.
+Granskningen gäller version `0.1.0-poc`. Tabellen visar läget efter den första åtgärdsomgången. Varje åtgärdat fynd har ett regressionstest som misslyckades före rättningen. Testerna listas i README under *Guarantees and their tests*.
 
 | ID | Status | Vad som gjorts |
 | --- | --- | --- |
 | PL-01 | **Åtgärdat** | En saknad sökväg bedöms på den plats där den faktiskt skulle ligga, efter att symlänkarna på vägen har följts. Dinglande symlänkar ger "permission denied". |
 | PL-02 | **Åtgärdat** | Append-filer öppnas med `O_APPEND`, så kärnan placerar varje skrivning sist i filen. |
-| PL-03 | **Åtgärdat** | Varje katalog som en förfrågan passerar kontrolleras. vfat, exFAT, NTFS, CIFS/SMB, 9p (WSL), HFS och vboxsf nekas utifrån filsystemstyp, och casefoldade kataloger (ext4, f2fs, tmpfs, bcachefs) utifrån `FS_CASEFOLD_FL`. Regelprefixen kontrolleras också vid start och omladdning. Kvarstående och dokumenterat: ZFS med `casesensitivity=insensitive`, JFS och FUSE kan inte upptäckas. |
+| PL-03 | Öppet | Begränsningen är dokumenterad i README. Ingen upptäckt av skiftlägesokänsliga filsystem ännu. |
 | PL-04 | **Åtgärdat** | Sökvägar över 4 096 byte nekas. Matchningen är omskriven utan backtracking och tar O(segment × mönsterdelar). |
-| PL-05 | **Åtgärdat** | Fel i `Accept` leder till nytt försök med backoff. Högst 256 anslutningar totalt, 64 oautentiserade samtidigt, 2 oautentiserade per adress och 10 sessioner per anslutning. Efter en misslyckad handskakning väntar adressen 1 s, med fördubbling upp till 5 minuter. En lyckad inloggning nollställer väntetiden, och adresser glöms efter en timmes inaktivitet. |
-| PL-06 | **Åtgärdat** | Varje läsning och skrivning på en öppen fil prövas mot de aktuella reglerna. Nycklar som tagits bort återkallas även om nyckelfilen har fel på andra rader (tillagda nycklar väntar). Ändringar upptäcks via inod, ctime och SHA-256. |
-| PL-07 | **Åtgärdat** | Hela katalogerna för inställningar, nycklar, regler och värdnyckel nekas före alla regler, och loggfilen nekas som enskild fil. Värdnyckeln öppnas med `O_NOFOLLOW`. Tjänsten startar inte, och behåller den gamla konfigurationen vid omladdning, om den själv, dess grupp eller andra kan skriva konfigurationsfilerna eller deras kataloger. |
+| PL-05 | Delvis | Fel i `Accept` leder till nytt försök med backoff. Högst 64 samtidiga oautentiserade handskakningar och högst 10 sessioner per anslutning. `LimitNOFILE` och `TasksMax` är satta i enheten. Gränser per IP-adress saknas. |
+| PL-06 | Öppet | |
+| PL-07 | Delvis | Inställningsfilen, keys- och rules-filerna, värdnyckeln och loggfilen nekas före alla regler. Värdnyckeln öppnas med `O_NOFOLLOW` och kontrolleras på samma beskrivare. Ägare och rättigheter för konfigurationsfilerna kontrolleras ännu inte. |
 | PL-08 | **Åtgärdat** | Test med en FIDO2-signatur utan touch-flagga (nekas) och med flagga (godkänns). Tjänsten vägrar starta om x/crypto är äldre än v0.52.0. |
-| PL-09 | **Åtgärdat** | Kärna 5.6 eller senare (`openat2`) krävs. Reservvägen via `/proc/self/fd` är borttagen, och tjänsten startar inte utan `openat2`. |
+| PL-09 | Öppet | |
 | PL-10 | Dokumenterat | README beskriver nu det faktiska beteendet. |
 | PL-11 | **Åtgärdat** | Nya filer skapas med `0640`, och enheten sätter `UMask=0027`. |
-| PL-12 | **Åtgärdat** | Enheten har `ProtectSystem=strict` med kommenterade exempel på `ReadWritePaths=` och `InaccessiblePaths=`, samt `SystemCallFilter=@system-service`, `ProtectProc=invisible`, `ProcSubset=pid`, `UMask`, `LimitNOFILE` och `TasksMax`. Skrivningar som nekas av en skrivskyddad montering loggas med en hänvisning till `ReadWritePaths=`. Tjänsten startar inte med capabilities. Redan installerade enhetsfiler ändras inte förrän de ersätts. |
-| PL-13 | **Åtgärdat** (hashkedja kvar) | Ingenting öppnas, listas eller visas utan en loggpost, och åtkomsten återkommer när loggen fungerar igen. Högst 20 nekade händelser per session och sekund loggas, och resten summeras på en rad. Misslyckade inloggningar loggar fingeravtryck och användarnamn, och klientstyrda fält kapas vid 1 KiB. Hashkedja saknas, så README rekommenderar att loggen vidarebefordras från servern. |
-| PL-14 | **Åtgärdat** | Filer med fler än en hård länk nekas vid läsning, skrivning och stat, och de visas inte i listningar eller i `check`. |
-| PL-15 | **Åtgärdat** | `go.sum` är incheckad. Actions är fästa med commit-SHA, govulncheck har en fast version och Dependabot håller dem uppdaterade. Releaser får signerad byggproveniens (`gh attestation verify`) och en CycloneDX-SBOM per arkiv. |
+| PL-12 | Delvis | Tillagt: `SystemCallFilter=@system-service`, `ProtectProc=invisible`, `ProcSubset=pid`, `UMask`, `LimitNOFILE`, `TasksMax`, inget `AF_UNIX`. Kvar: `ProtectSystem=strict`, `InaccessiblePaths=` och kontroll av capabilities. |
+| PL-13 | Delvis | Misslyckade inloggningar loggar nyckelns fingeravtryck och användarnamnet. Klientstyrda fält kapas vid 1 KiB. Hastighetsbegränsning och hashkedja saknas. |
+| PL-14 | Dokumenterat | Begränsningen beskrivs i README. |
+| PL-15 | **Åtgärdat** | `go.sum` är incheckad. Actions är fästa med commit-SHA, govulncheck har en fast version och Dependabot håller dem uppdaterade. Signering och SBOM saknas. |
 | PL-16, PL-17 | Info | |
 
 ---

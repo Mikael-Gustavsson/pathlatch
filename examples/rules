@@ -17,6 +17,16 @@
 #
 # Rules apply to the real file after symlinks are followed. Check the result
 # with:  pathlatch check IDENTITY   and   pathlatch explain IDENTITY PATH
+#
+# Never served, whatever the rules say: Pathlatch's own configuration and
+# host key directories, its log file, files with more than one hard link,
+# and anything on a case-insensitive filesystem (vfat, exFAT, NTFS, SMB,
+# WSL's /mnt/c, casefolded ext4, ...). Pathlatch refuses to start if a rule
+# points into one.
+#
+# Under systemd the filesystem is read-only for Pathlatch: list the
+# directories that write and append rules reach in ReadWritePaths= in
+# pathlatch.service (for this file: /srv/data/projects /srv/data/logs).
 
 [anna]
 read    /srv/data/public/**

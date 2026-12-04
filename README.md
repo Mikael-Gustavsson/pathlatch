@@ -210,8 +210,9 @@ commands. You never need to read code.
    reachable (or not) and you do not understand why.
 5. Save. The service picks up the change within seconds.
 
-To revoke access, remove the key line (open sessions end at once) or the
-rules. The audit log (`journalctl -u pathlatch`, or the log file) records
+To revoke access, remove the key line (open sessions end at once, even if
+you made a mistake elsewhere in the file) or the rules (files already open
+lose access at their next read or write). The audit log (`journalctl -u pathlatch`, or the log file) records
 every login, file open and close with byte counts, and every refusal with
 the rule line that decided it. File contents are never logged.
 
@@ -317,13 +318,21 @@ go test ./internal/glob -run '^$' -fuzz FuzzMatchNoPanicNoDotDot -fuzztime 30s
 The tests use Linux-only system calls (`openat2`), so run them on Linux
 (or WSL). CI (`.github/workflows/ci.yml`) runs gofmt, vet, the tests with
 the race detector, short fuzzing, govulncheck and a static build for amd64
-and arm64 on every push and pull request.
+and arm64 on every push and pull request, and every Monday so that newly
+published vulnerabilities in dependencies are noticed.
+
+Tests that need what an unprivileged test cannot set up (a vfat or 9p
+mount, a kernel without `openat2`, capabilities, a full disk) replace the
+system call behind a small hook; the end-to-end behaviour was also checked
+manually under systemd.
 
 **Releasing:** push a tag such as `v0.1.0`. The release workflow
 (`.github/workflows/release.yml`) runs the same checks, builds
 `pathlatch-<tag>-linux-{amd64,arm64}.tar.gz` with the version stamped in,
-writes `SHA256SUMS` and publishes a GitHub release with the getting-started
-guide as release notes.
+writes a CycloneDX SBOM per archive and `SHA256SUMS`, attests the build
+provenance of archives and binaries (verify with `gh attestation verify`),
+and publishes a GitHub release with the getting-started guide as release
+notes.
 
 The module path is `github.com/Mikael-Gustavsson/pathlatch`.
 
@@ -336,8 +345,8 @@ internal/config      keys, rules and settings files; host key
 internal/glob        path patterns
 internal/policy      rules engine (no filesystem access)
 internal/fsguard     the only code that touches served files
-internal/sftpfront   SFTP requests -> fsguard, audit entries
-internal/sshd        SSH server: keys only, SFTP only, timeouts
+internal/sftpfront   SFTP requests -> fsguard, audit entries (no access without one)
+internal/sshd        SSH server: keys only, SFTP only, timeouts, connection limits
 internal/audit       JSON-lines audit log
 internal/archtest    architecture checks
 examples/            commented example configuration
