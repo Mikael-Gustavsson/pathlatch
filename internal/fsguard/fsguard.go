@@ -328,7 +328,7 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	}
 	f, err := openNoFollow(real, flags, NewFileMode)
 	if err != nil {
-		return nil, res, err
+		return nil, res, readOnlyHint(err)
 	}
 	if err := requireServable(f, need.String()); err != nil {
 		f.Close()
@@ -561,7 +561,7 @@ func (g *Guard) openForMeta(id, p, op string) (*os.File, Resolved, error) {
 	}
 	f, err := openNoFollow(real, unix.O_WRONLY, 0)
 	if err != nil {
-		return nil, res, err
+		return nil, res, readOnlyHint(err)
 	}
 	if err := requireServable(f, op); err != nil {
 		f.Close()
@@ -675,4 +675,36 @@ func (g *Guard) Recheck(id, real string, op policy.Op) error {
 	}
 	d.Reason = "rules changed while the file was open: " + d.Reason
 	return &DeniedError{Path: real, Op: op.String(), Decision: d}
+}
+
+// capget is the system call; tests replace it.
+var capget = unix.Capget
+
+// CheckCapabilities refuses to run with any Linux capability in the
+// effective or permitted set. CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH
+// would let Pathlatch read files that the operating system would otherwise
+// keep from it, removing the second line of defence behind the rules.
+func CheckCapabilities() error {
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := capget(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("cannot read the process's capabilities: %w", err)
+	}
+	eff := uint64(data[1].Effective)<<32 | uint64(data[0].Effective)
+	perm := uint64(data[1].Permitted)<<32 | uint64(data[0].Permitted)
+	if eff|perm != 0 {
+		return fmt.Errorf("the process has Linux capabilities (effective %#x, permitted %#x); "+
+			"run pathlatch with CapabilityBoundingSet= and AmbientCapabilities= empty, as in deploy/pathlatch.service", eff, perm)
+	}
+	return nil
+}
+
+// readOnlyHint explains a write refused by a read-only mount: under
+// systemd with ProtectSystem=strict, only directories listed in
+// ReadWritePaths= can be written.
+func readOnlyHint(err error) error {
+	if errors.Is(err, unix.EROFS) {
+		return fmt.Errorf("%w (under systemd with ProtectSystem=strict, add the directory to ReadWritePaths= in the unit)", err)
+	}
+	return err
 }

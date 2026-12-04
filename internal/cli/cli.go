@@ -41,6 +41,7 @@ var (
 	// module information. sshd's tests check a real build instead.
 	checkDependencies = sshd.CheckDependencies
 	checkKernel       = fsguard.CheckKernel
+	checkCapabilities = fsguard.CheckCapabilities
 	// checkCaseSensitive is replaced in tests, which cannot mount a
 	// case-insensitive filesystem.
 	checkCaseSensitive = fsguard.CheckCaseSensitive
@@ -281,7 +282,7 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "error: refusing to run as root; run pathlatch as its own unprivileged user")
 		return 1
 	}
-	for _, check := range []func() error{checkDependencies, checkKernel} {
+	for _, check := range []func() error{checkDependencies, checkKernel, checkCapabilities} {
 		if err := check(); err != nil {
 			fmt.Fprintln(stderr, "error: refusing to start:", err)
 			return 1

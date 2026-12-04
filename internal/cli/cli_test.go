@@ -115,6 +115,18 @@ func TestServeChecksKernel(t *testing.T) {
 	}
 }
 
+// PL-12: serve refuses to start with Linux capabilities.
+func TestServeChecksCapabilities(t *testing.T) {
+	geteuid = func() int { return 1000 }
+	checkCapabilities = func() error { return errors.New("the process has Linux capabilities") }
+	defer func() { geteuid = os.Geteuid; checkCapabilities = fsguard.CheckCapabilities }()
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"serve"}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "capabilities") {
+		t.Errorf("code %d, stderr %q: want a refusal naming capabilities", code, stderr.String())
+	}
+}
+
 func TestValidate(t *testing.T) {
 	f := newFixture(t)
 	code, out, errs := f.run("validate")

@@ -338,3 +338,49 @@ func TestCaseInsensitiveWriteAndLinkTarget(t *testing.T) {
 		t.Errorf("rules that only reach case-sensitive directories: %v", err)
 	}
 }
+
+// PL-12: a process with capabilities (such as CAP_DAC_OVERRIDE, which
+// ignores file permissions) refuses to serve.
+func TestCapabilitiesRefused(t *testing.T) {
+	var st unix.CapUserData
+	saved := capget
+	defer func() { capget = saved }()
+	if err := CheckCapabilities(); err != nil && os.Geteuid() != 0 {
+		t.Errorf("unprivileged test process: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		eff, perm uint32
+	}{{"effective", 1 << unix.CAP_DAC_OVERRIDE, 0}, {"permitted", 0, 1 << unix.CAP_NET_BIND_SERVICE}} {
+		capget = func(h *unix.CapUserHeader, d *unix.CapUserData) error {
+			st = unix.CapUserData{Effective: tc.eff, Permitted: tc.perm}
+			*d = st
+			return nil
+		}
+		if err := CheckCapabilities(); err == nil {
+			t.Errorf("%s capability accepted", tc.name)
+		}
+	}
+}
+
+// PL-12: a write refused by a read-only mount (ProtectSystem=strict)
+// says how to allow it.
+func TestReadOnlyMountHint(t *testing.T) {
+	root := tree(t)
+	g := guardFor(t, root)
+	saved := openat2
+	openat2 = func(dirfd int, p string, how *unix.OpenHow) (int, error) {
+		if how.Flags&(unix.O_WRONLY|unix.O_RDWR) != 0 {
+			return -1, unix.EROFS
+		}
+		return saved(dirfd, p, how)
+	}
+	defer func() { openat2 = saved }()
+	_, _, err := g.OpenWrite("anna", root+"/projects/plan.md", WriteFlags{})
+	if err == nil || !strings.Contains(err.Error(), "ReadWritePaths=") {
+		t.Errorf("write on a read-only mount: %v, want a hint about ReadWritePaths=", err)
+	}
+	if _, err := g.Truncate("anna", root+"/projects/plan.md", 0); err == nil || !strings.Contains(err.Error(), "ReadWritePaths=") {
+		t.Errorf("truncate on a read-only mount: %v, want a hint about ReadWritePaths=", err)
+	}
+}
