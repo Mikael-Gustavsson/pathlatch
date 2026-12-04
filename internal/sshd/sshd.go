@@ -78,6 +78,10 @@ type Options struct {
 	IdleTimeout time.Duration // 0 disables (tests only)
 	MaxSession  time.Duration // 0 disables (tests only)
 	MaxStartups int           // 0 means DefaultMaxStartups
+
+	// afterHandshake, if set, runs between a successful handshake and the
+	// session's registration (tests only).
+	afterHandshake func()
 }
 
 // Server is a running SSH/SFTP server.
@@ -177,14 +181,7 @@ func (s *Server) SetKeys(k *config.Keys) {
 	defer s.mu.Unlock()
 	for c, fp := range s.conns {
 		id := c.Permissions.Extensions[extIdentity]
-		still := false
-		for _, e := range k.List {
-			if e.Fingerprint == fp && e.Identity == id {
-				still = true
-				break
-			}
-		}
-		if !still {
+		if !accepts(k, fp, id) {
 			s.opts.Log.Log(audit.Event{
 				Event: "session-revoked", Remote: c.RemoteAddr().String(), Identity: id, Key: fp,
 				Result: audit.OK, Reason: "key removed from keys file",
@@ -192,6 +189,16 @@ func (s *Server) SetKeys(k *config.Keys) {
 			c.Close()
 		}
 	}
+}
+
+// accepts reports whether k still accepts the key fp for identity id.
+func accepts(k *config.Keys, fp, id string) bool {
+	for _, e := range k.List {
+		if e.Fingerprint == fp && e.Identity == id {
+			return true
+		}
+	}
+	return false
 }
 
 // Serve accepts connections on l until Close is called.
@@ -392,7 +399,24 @@ func (s *Server) handle(nc net.Conn, host string) {
 	ic.arm()
 	id := sconn.Permissions.Extensions[extIdentity]
 	fp := sconn.Permissions.Extensions[extKey]
+	if s.opts.afterHandshake != nil {
+		s.opts.afterHandshake()
+	}
+	// SetKeys stores the new keys before it takes s.mu to close the
+	// sessions they no longer accept. Checking again under s.mu, after
+	// the handshake checked the old keys, closes the gap between the two:
+	// either SetKeys sees this session, or this check sees the new keys.
 	s.mu.Lock()
+	if !accepts(s.keys.Load(), fp, id) {
+		s.mu.Unlock()
+		s.connClosed()
+		s.opts.Log.Log(audit.Event{
+			Event: "session-revoked", Session: sid, Remote: remote, Identity: id, Key: fp,
+			Result: audit.OK, Reason: "key removed from keys file during login",
+		})
+		sconn.Close()
+		return
+	}
 	s.conns[sconn] = fp
 	s.mu.Unlock()
 	start := time.Now()

@@ -553,3 +553,24 @@ func TestTotalConnectionsLimited(t *testing.T) {
 		c.Close()
 	}
 }
+
+// F-04 (review 2026-12-04): a key revoked while its login is between the
+// handshake and the session's registration must not keep the session.
+func TestKeyRevokedDuringLoginEndsSession(t *testing.T) {
+	e := setup(t, 0, 0)
+	keys, err := config.ParseKeys("keys", []byte(keyLine("anna-agent", e.agent)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.restart(Options{Log: audit.New(e.log), afterHandshake: func() { e.srv.SetKeys(keys) }})
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+	waitClosed(t, c, 3*time.Second)
+	waitLog(t, e, "session-revoked")
+	if strings.Contains(e.log.String(), `"event":"login"`) {
+		t.Errorf("revoked login logged as a login:\n%s", e.log)
+	}
+}
