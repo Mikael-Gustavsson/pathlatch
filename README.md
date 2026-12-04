@@ -1,5 +1,7 @@
 # Pathlatch
 
+[![ci](https://github.com/Mikael-Gustavsson/pathlatch/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mikael-Gustavsson/pathlatch/actions/workflows/ci.yml?query=branch%3Amain)
+
 Pathlatch gives remote access to selected files on a server that also holds
 files that must never leave it. It is a single executable with its own SSH
 server that offers nothing but SFTP, and every file operation is checked
@@ -401,6 +403,20 @@ The tests use Linux-only system calls (`openat2`), so run them on Linux
 the race detector, short fuzzing, govulncheck and a static build for amd64
 and arm64 on every push and pull request, and every Monday so that newly
 published vulnerabilities in dependencies are noticed.
+
+**Test results:** each CI run's summary page (Actions → the run →
+Summary) shows the tests per package (passed, failed, skipped), the
+statement coverage per package by all tests, failed and skipped tests by
+name, and the slowest tests. The run's `test-results` artifact holds the
+raw `go test -json` stream, the coverage profile and an HTML coverage
+report (`coverage.html`), kept for 30 days. The same summary can be
+produced locally:
+
+```sh
+go test -json -coverpkg=./... -coverprofile=coverage.out ./... > test-results.json
+bash .github/test-summary.sh test-results.json coverage.out
+go tool cover -html=coverage.out
+```
 
 Tests that need what an unprivileged test cannot set up (a vfat or 9p
 mount, a kernel without `openat2`, capabilities, a full disk) replace the
