@@ -99,9 +99,38 @@ func (s *Session) logOrRefuse(e audit.Event) error {
 	return nil
 }
 
+// logFirst returns an fsguard.Before that writes the entry for an allowed
+// change before the change happens, and stops the change when the entry
+// cannot be written. *ran records that it was called.
+func (s *Session) logFirst(ev, p string, op func(fsguard.Resolved) string, ran *bool) fsguard.Before {
+	return func(res fsguard.Resolved) error {
+		*ran = true
+		return s.logOrRefuse(s.event(ev, op(res), p, res, nil))
+	}
+}
+
+// logNotDone logs a change that was refused or failed, unless it failed
+// because its own entry could not be written.
+func (s *Session) logNotDone(ev, op, p string, res fsguard.Resolved, err error, ran bool) {
+	if ran && errors.Is(err, errNoAuditLog) {
+		return
+	}
+	s.log(s.event(ev, op, p, res, err))
+}
+
+func fixedOp(op string) func(fsguard.Resolved) string {
+	return func(fsguard.Resolved) string { return op }
+}
+
+func writeOp(res fsguard.Resolved) string {
+	if res.AppendOnly() {
+		return "append"
+	}
+	return "write"
+}
+
 // refuseIfLogFailing refuses an access that is not logged when it
-// succeeds, or that would change a file before it is logged, while the
-// audit log is failing. The refusal itself is logged, which also notices
+// succeeds while the audit log is failing. The refusal itself is logged, which also notices
 // when the log works again.
 func (s *Session) refuseIfLogFailing(ev, op, p string) error {
 	if !s.Log.Failing() {
@@ -200,22 +229,17 @@ func (s *Session) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
 
 func (s *Session) openWrite(r *sftp.Request) (*trackedFile, error) {
 	pf := r.Pflags()
-	if err := s.refuseIfLogFailing("open", "write", r.Filepath); err != nil {
-		return nil, err
-	}
+	ran := false
 	w, res, err := s.Guard.OpenWrite(s.Identity, r.Filepath, fsguard.WriteFlags{
 		Read: pf.Read, Create: pf.Creat, Trunc: pf.Trunc, Excl: pf.Excl,
+		Before: s.logFirst("open", r.Filepath, writeOp, &ran),
 	})
-	op := "write"
-	if err == nil && w.AppendOnly() {
-		op = "append"
-	}
 	if err != nil {
-		s.log(s.event("open", op, r.Filepath, res, err))
-		return nil, clientError(err)
-	}
-	if err := s.logOrRefuse(s.event("open", op, r.Filepath, res, nil)); err != nil {
-		w.Close()
+		op := "write"
+		if ran {
+			op = writeOp(res)
+		}
+		s.logNotDone("open", op, r.Filepath, res, err, ran)
 		return nil, clientError(err)
 	}
 	need := policy.OpWrite
@@ -309,22 +333,20 @@ func (s *Session) Filecmd(r *sftp.Request) error {
 			return s.denyUnsupported("chmod/chown", r.Filepath)
 		}
 		if flags.Size {
-			if err := s.refuseIfLogFailing("setstat", "truncate", r.Filepath); err != nil {
-				return err
-			}
-			res, err := s.Guard.Truncate(s.Identity, r.Filepath, int64(attrs.Size))
-			s.log(s.event("setstat", "truncate", r.Filepath, res, err))
+			ran := false
+			res, err := s.Guard.Truncate(s.Identity, r.Filepath, int64(attrs.Size),
+				s.logFirst("setstat", r.Filepath, fixedOp("truncate"), &ran))
 			if err != nil {
+				s.logNotDone("setstat", "truncate", r.Filepath, res, err, ran)
 				return clientError(err)
 			}
 		}
 		if flags.Acmodtime {
-			if err := s.refuseIfLogFailing("setstat", "set-times", r.Filepath); err != nil {
-				return err
-			}
-			res, err := s.Guard.SetTimes(s.Identity, r.Filepath, int64(attrs.Atime), int64(attrs.Mtime))
-			s.log(s.event("setstat", "set-times", r.Filepath, res, err))
+			ran := false
+			res, err := s.Guard.SetTimes(s.Identity, r.Filepath, int64(attrs.Atime), int64(attrs.Mtime),
+				s.logFirst("setstat", r.Filepath, fixedOp("set-times"), &ran))
 			if err != nil {
+				s.logNotDone("setstat", "set-times", r.Filepath, res, err, ran)
 				return clientError(err)
 			}
 		}

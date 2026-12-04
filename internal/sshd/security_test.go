@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/Mikael-Gustavsson/pathlatch/internal/audit"
@@ -629,5 +630,75 @@ func TestAlgorithmsFollowLibrary(t *testing.T) {
 		if len(pair[1]) == 0 {
 			t.Errorf("no %s algorithms left", kind)
 		}
+	}
+}
+
+// failingOn fails every write that contains all of parts, as a log that
+// breaks at exactly that entry would.
+type failingOn struct {
+	w     io.Writer
+	parts []string
+}
+
+func (f *failingOn) Write(p []byte) (int, error) {
+	for _, s := range f.parts {
+		if !strings.Contains(string(p), s) {
+			return f.w.Write(p)
+		}
+	}
+	return 0, syscall.ENOSPC
+}
+
+// F-05 (review 2026-12-04): the audit entry for creating, overwriting or
+// truncating a file is written before the change. If it cannot be
+// written, the file is left as it was.
+func TestNoChangeWithoutAuditEntry(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		parts []string
+		do    func(sc *sftp.Client, dir string) error
+	}{
+		{"create", []string{`"op":"write"`, "new.md", `"result":"allowed"`}, func(sc *sftp.Client, dir string) error {
+			f, err := sc.Create(dir + "/new.md")
+			if err == nil {
+				f.Close()
+			}
+			return err
+		}},
+		{"overwrite", []string{`"op":"write"`, "plan.md", `"result":"allowed"`}, func(sc *sftp.Client, dir string) error {
+			f, err := sc.OpenFile(dir+"/plan.md", os.O_WRONLY|os.O_TRUNC)
+			if err == nil {
+				f.Close()
+			}
+			return err
+		}},
+		{"truncate", []string{`"op":"truncate"`, `"result":"allowed"`}, func(sc *sftp.Client, dir string) error {
+			return sc.Truncate(dir+"/plan.md", 0)
+		}},
+		{"set times", []string{`"op":"set-times"`, `"result":"allowed"`}, func(sc *sftp.Client, dir string) error {
+			mt := time.Unix(1_000_000_000, 0)
+			return sc.Chtimes(dir+"/plan.md", mt, mt)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := setup(t, 0, 0)
+			dir := e.root + "/projects"
+			before, err := os.Stat(dir + "/plan.md")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.restart(Options{Log: audit.New(&failingOn{w: e.log, parts: c.parts})})
+			sc, _ := e.sftp(e.anna)
+			if err := c.do(sc, dir); err == nil {
+				t.Error("succeeded without its audit entry")
+			}
+			if _, err := os.Stat(dir + "/new.md"); err == nil {
+				t.Error("file created without an audit entry")
+			}
+			after, _ := os.Stat(dir + "/plan.md")
+			if b, _ := os.ReadFile(dir + "/plan.md"); string(b) != "plan v1" || !after.ModTime().Equal(before.ModTime()) {
+				t.Errorf("plan.md changed without an audit entry (%q, %s)", b, after.ModTime())
+			}
+		})
 	}
 }

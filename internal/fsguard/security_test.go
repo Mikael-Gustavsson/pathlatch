@@ -209,7 +209,7 @@ func TestHardLinksRefused(t *testing.T) {
 	if _, _, err := g.OpenWrite("anna", root+"/projects/hard.md", WriteFlags{}); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("write through hard link: %v, want permission denied", err)
 	}
-	if _, err := g.Truncate("anna", root+"/projects/hard.md", 0); !errors.Is(err, fs.ErrPermission) {
+	if _, err := g.Truncate("anna", root+"/projects/hard.md", 0, nil); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("truncate through hard link: %v, want permission denied", err)
 	}
 	// F-01 (review 2026-12-04): opening with truncation must be refused
@@ -393,7 +393,7 @@ func TestReadOnlyMountHint(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "ReadWritePaths=") {
 		t.Errorf("write on a read-only mount: %v, want a hint about ReadWritePaths=", err)
 	}
-	if _, err := g.Truncate("anna", root+"/projects/plan.md", 0); err == nil || !strings.Contains(err.Error(), "ReadWritePaths=") {
+	if _, err := g.Truncate("anna", root+"/projects/plan.md", 0, nil); err == nil || !strings.Contains(err.Error(), "ReadWritePaths=") {
 		t.Errorf("truncate on a read-only mount: %v, want a hint about ReadWritePaths=", err)
 	}
 }
