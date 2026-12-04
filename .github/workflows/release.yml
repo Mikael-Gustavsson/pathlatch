@@ -60,7 +60,7 @@ jobs:
           {
             echo "Pathlatch ${TAG}: a single static Linux binary that serves selected files over SFTP according to a plain-text rules file."
             echo
-            echo "**Assets:** \`pathlatch-${TAG}-linux-amd64.tar.gz\`, \`pathlatch-${TAG}-linux-arm64.tar.gz\` (binary, README, LICENSE, examples/, deploy/pathlatch.service, GETTING_STARTED.md), a CycloneDX SBOM per archive (\`.cdx.json\`) and \`SHA256SUMS\`. Archives and binaries carry a signed build provenance attestation: \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
+            echo "**Assets:** \`pathlatch-${TAG}-linux-amd64.tar.gz\`, \`pathlatch-${TAG}-linux-arm64.tar.gz\` (binary, README, SECURITY.md, LICENSE, examples/, deploy/pathlatch.service, GETTING_STARTED.md), a CycloneDX SBOM per archive (\`.cdx.json\`) and \`SHA256SUMS\`. Archives and binaries carry a signed build provenance attestation: \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
             echo
             sed -e "s|^VERSION=vX.Y.Z .*|VERSION=${TAG}|" -e '1s/^# .*/## Getting started/' docs/GETTING_STARTED.md
           } > dist/NOTES.md
