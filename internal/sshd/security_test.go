@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/Mikael-Gustavsson/pathlatch/internal/audit"
 	"github.com/Mikael-Gustavsson/pathlatch/internal/config"
+	"github.com/Mikael-Gustavsson/pathlatch/internal/policy"
 )
 
 // flakyListener fails its first n Accept calls with EMFILE, as a listener
@@ -231,5 +233,51 @@ func TestFIDO2RequiresTouch(t *testing.T) {
 	if c, err := e.dial(ssh.PublicKeys(untouched)); err == nil {
 		c.Close()
 		t.Fatal("FIDO2 login without touch (user-presence flag 0) accepted")
+	}
+}
+
+// PL-06: a rule change also applies to files that are already open: the
+// next read or write on the handle is checked against the new rules.
+func TestRuleChangeAppliesToOpenHandles(t *testing.T) {
+	e := setup(t, 0, 0)
+	sc, _ := e.sftp(e.anna)
+	r, err := sc.Open(e.root + "/public/a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w, err := sc.OpenFile(e.root+"/projects/plan.md", os.O_WRONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	a, err := sc.OpenFile(e.root+"/logs/app.log", os.O_WRONLY|os.O_APPEND)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// New rules: public is gone, projects is only appendable, logs is gone.
+	rules, err := config.ParseRules("rules", []byte(strings.ReplaceAll(
+		"[anna]\nappend ROOT/projects/*.md\n", "ROOT", e.root)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.opts.Guard.SetPolicy(policy.New(rules))
+
+	if _, err := r.ReadAt(make([]byte, 4), 0); !isPermission(err) {
+		t.Errorf("read after the rule was removed: %v, want permission denied", err)
+	}
+	if _, err := w.WriteAt([]byte("X"), 0); !isPermission(err) {
+		t.Errorf("overwrite after write became append: %v, want permission denied", err)
+	}
+	if _, err := a.Write([]byte("more\n")); !isPermission(err) {
+		t.Errorf("append after the rule was removed: %v, want permission denied", err)
+	}
+	if !strings.Contains(e.log.String(), "rules changed") {
+		t.Errorf("refusal on an open handle not logged:\n%s", e.log)
+	}
+	if b, _ := os.ReadFile(e.root + "/projects/plan.md"); string(b) != "plan v1" {
+		t.Errorf("plan.md changed to %q", b)
 	}
 }

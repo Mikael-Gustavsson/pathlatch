@@ -17,6 +17,7 @@ import (
 
 	"github.com/Mikael-Gustavsson/pathlatch/internal/audit"
 	"github.com/Mikael-Gustavsson/pathlatch/internal/fsguard"
+	"github.com/Mikael-Gustavsson/pathlatch/internal/policy"
 )
 
 // Session serves SFTP requests for one authenticated identity.
@@ -122,7 +123,11 @@ func (s *Session) openWrite(r *sftp.Request) (*trackedFile, error) {
 	if err != nil {
 		return nil, clientError(err)
 	}
-	return &trackedFile{s: s, path: r.Filepath, real: res.Real, r: w, w: w, closer: w, appendMode: pf.Append}, nil
+	need := policy.OpWrite
+	if w.AppendOnly() {
+		need = policy.OpAppend
+	}
+	return &trackedFile{s: s, path: r.Filepath, real: res.Real, r: w, w: w, closer: w, appendMode: pf.Append, writeOp: need}, nil
 }
 
 // trackedFile counts bytes and logs a close event.
@@ -132,13 +137,28 @@ type trackedFile struct {
 	r          io.ReaderAt
 	w          fsguard.Writer
 	closer     io.Closer
-	appendMode bool // SFTP append flag: every write goes to the end
+	appendMode bool      // SFTP append flag: every write goes to the end
+	writeOp    policy.Op // permission each write needs
 	read       atomic.Int64
 	written    atomic.Int64
 	closed     atomic.Bool
 }
 
+// recheck refuses a read or write on an open handle when the rules no
+// longer allow it, and logs the refusal.
+func (t *trackedFile) recheck(ev string, op policy.Op) error {
+	err := t.s.Guard.Recheck(t.s.Identity, t.real, op)
+	if err != nil {
+		t.s.Log.Log(t.s.event(ev, op.String(), t.path, fsguard.Resolved{Real: t.real}, err))
+		return clientError(err)
+	}
+	return nil
+}
+
 func (t *trackedFile) ReadAt(p []byte, off int64) (int, error) {
+	if err := t.recheck("read", policy.OpRead); err != nil {
+		return 0, err
+	}
 	n, err := t.r.ReadAt(p, off)
 	t.read.Add(int64(n))
 	return n, err
@@ -147,6 +167,9 @@ func (t *trackedFile) ReadAt(p []byte, off int64) (int, error) {
 func (t *trackedFile) WriteAt(p []byte, off int64) (int, error) {
 	if t.w == nil {
 		return 0, sftp.ErrSSHFxPermissionDenied
+	}
+	if err := t.recheck("write", t.writeOp); err != nil {
+		return 0, err
 	}
 	if t.appendMode {
 		// With the SFTP append flag the offset is ignored and data goes

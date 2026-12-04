@@ -663,3 +663,16 @@ func Exists(p string) bool {
 	_, err := os.Lstat(p)
 	return err == nil
 }
+
+// Recheck asks the current policy again whether identity may still perform
+// op on the resolved path real of a file opened earlier. It is called
+// before every read and write on an open handle, so that a rule change
+// takes effect at once and not only for files opened after it.
+func (g *Guard) Recheck(id, real string, op policy.Op) error {
+	d := g.Policy().Check(id, real, op)
+	if d.Allowed {
+		return nil
+	}
+	d.Reason = "rules changed while the file was open: " + d.Reason
+	return &DeniedError{Path: real, Op: op.String(), Decision: d}
+}
