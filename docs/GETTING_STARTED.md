@@ -55,7 +55,18 @@ sudo install -m 0644 examples/pathlatch.conf examples/keys examples/rules /etc/p
 Give the `pathlatch` user read access to the files it should serve (and
 write access where rules allow writing), and **no** access to sensitive
 files. That Unix-level separation is a second, independent barrier.
-Pathlatch refuses to run as root.
+
+Pathlatch refuses to start:
+
+- as root, or with any Linux capability;
+- if the `pathlatch` user, its group or others can write the files in
+  `/etc/pathlatch` or the directory itself (the commands above get this
+  right: owned by root, mode 0644/0755);
+- if a rule reaches a case-insensitive filesystem (vfat, exFAT, NTFS,
+  SMB, WSL's `/mnt/c`, casefolded ext4 and others), where `deny` rules
+  could be bypassed by changing letter case.
+
+Files with more than one hard link are never served.
 
 ## 3. Configure
 
@@ -85,6 +96,11 @@ pathlatch explain  -config /etc/pathlatch/pathlatch.conf anna /srv/data/projects
 ```
 
 ## 4. Run as a service
+
+The unit makes the whole filesystem read-only for Pathlatch. If your
+rules grant `write` or `append`, first uncomment `ReadWritePaths=` in
+`deploy/pathlatch.service` and list those directories (for the example
+above, `/srv/data/projects`).
 
 ```sh
 sudo install -m 0644 deploy/pathlatch.service /etc/systemd/system/

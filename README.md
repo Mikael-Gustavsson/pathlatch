@@ -63,7 +63,8 @@ source.
 
 **From a release (recommended):** download the archive for your CPU from
 [Releases](https://github.com/Mikael-Gustavsson/pathlatch/releases), verify
-it against `SHA256SUMS` and follow the `GETTING_STARTED.md` inside it (also
+it against `SHA256SUMS` and its build provenance (`gh attestation verify`),
+and follow the `GETTING_STARTED.md` inside it (also
 in [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)). The archive holds
 the static binary, the example configuration and the systemd unit.
 
@@ -95,7 +96,16 @@ access where rules allow writing) — and should have **no** access to the
 sensitive files. That Unix-level separation is a second, independent
 barrier.
 
-Pathlatch refuses to start as root.
+Pathlatch refuses to start as root, or with any Linux capability. It also
+refuses a configuration it could change itself: the settings, keys and
+rules files and their directories must not be writable by the `pathlatch`
+user, its group or others (owned by root with mode 0644, as above, is
+right).
+
+The unit makes the whole filesystem read-only for Pathlatch
+(`ProtectSystem=strict`). If rules grant `write` or `append`, list those
+directories in `ReadWritePaths=` in the unit; a write refused for this
+reason is logged with a hint.
 
 ## Configuration
 
@@ -126,13 +136,26 @@ an existing file), `write` (read, create, overwrite, truncate), `deny`.
    a rule when directory names are themselves sensitive. File names outside
    the rules are never shown, and a missing file outside the rules looks the
    same as an existing one ("permission denied"), also behind symlinks.
-8. Pathlatch's own files (settings, keys, rules, host key, log file) are
-   never served, whatever the rules say.
+8. Pathlatch's own files are never served, whatever the rules say:
+   everything in the directories holding the settings, keys and rules files
+   and the host key, and the log file itself.
+9. Files with more than one hard link are never served: a hard link inside
+   the rules could otherwise give access to a file outside them.
+10. Directories on case-insensitive filesystems are never served (vfat,
+    exFAT, NTFS, CIFS/SMB, 9p such as WSL's `/mnt/c`, HFS, VirtualBox
+    shares, and casefolded ext4/f2fs/tmpfs directories): there, a `deny`
+    rule could be bypassed by changing letter case. Pathlatch refuses to
+    start if a rule's fixed part lies on one, and refuses each request that
+    passes through one.
 
 **Reloading:** Pathlatch rereads the keys and rules files when they change
-(checked every 5 seconds) or on `SIGHUP` (`systemctl reload pathlatch`). If
-a changed file has an error, the previous configuration stays in force and
-the error is logged. Removing a key ends that key's open sessions.
+(checked every 5 seconds by content, inode and change time) or on `SIGHUP`
+(`systemctl reload pathlatch`). If a changed file has an error, or fails the
+checks above, the previous configuration stays in force and the error is
+logged, with one exception: keys removed from the keys file are revoked at
+once even if the file has errors elsewhere (keys it adds wait until it is
+fixed). Removing a key ends that key's open sessions; a rule change applies
+to open files from their next read or write.
 
 ## Commands
 
@@ -204,23 +227,31 @@ valid key, trying to:
 | Get a shell, run commands, open tunnels | Only the `sftp` subsystem is served; everything else is refused and logged |
 | Escape with `..` or symlinks | Rules are matched against the fully resolved path |
 | Swap a directory for a symlink between check and open | The checked path is opened with `openat2(RESOLVE_NO_SYMLINKS)`; without `openat2` (kernel before 5.6) the service does not start |
+| Bypass a `deny` rule by changing letter case | Case-insensitive filesystems and casefolded directories are refused, at start-up and on every request |
+| Reach a file outside the rules through a hard link inside them | Files with more than one hard link are refused |
 | Discover file names | Listings are filtered; missing and forbidden files give the same error, also through symlinks that point outside the rules |
 | Overwrite an append-only file | Append-only files are opened with `O_APPEND`, so the kernel puts every write at the end, even with several writers at once; writes must start at the end of the file; truncation is refused |
-| Read the host key, or edit the keys or rules files, through a broad rule | Pathlatch's own files are denied ahead of every rule |
-| Exhaust the service with connections | At most 64 connections may be in the handshake at once (more are closed at once); at most 10 sessions per connection; a failed `accept` (for example out of file descriptors) is retried instead of stopping the service |
+| Read the host key, or edit the keys or rules files, through a broad rule | Pathlatch's own files, and everything in the configuration and host key directories, are denied ahead of every rule |
+| Change the rules after taking over the service process | The service refuses to start (and keeps the old configuration on reload) if it can write its settings, keys or rules files or their directories; it refuses to run with capabilities; the unit makes the filesystem read-only except where `ReadWritePaths=` allows |
+| Exhaust the service with connections | At most 256 connections in all, 64 in the handshake at once and 2 in the handshake per address (more are closed at once); after a failed handshake an address waits 1 s, doubling up to 5 minutes; at most 10 sessions per connection; a failed `accept` (for example out of file descriptors) is retried instead of stopping the service |
 | Exhaust the CPU with long paths or many `**` | Paths longer than 4,096 bytes are refused; matching takes time proportional to path length times pattern length |
 | Rename, delete, chmod, chown, mkdir, link | Refused in this version |
 | Exploit a broken rules file | Fail closed: errors stop startup, or keep the previous rules on reload |
-| Keep access after revocation | Removing a key ends its open sessions |
+| Keep access after revocation | Removing a key ends its open sessions, even if the edited keys file has errors; a rule change applies to open files from their next read or write |
+| Act unrecorded while the audit log cannot be written (for example a full disk) | Nothing is opened, listed or shown without an audit entry; access resumes when the log works again |
+| Flood the audit log with refusals | At most 20 denied events per session and second are written; the rest are counted in one summary line |
+| Install a tampered release | Release archives carry a signed build provenance attestation (`gh attestation verify`) and a CycloneDX SBOM |
 | Hang the service with a FIFO | Files are opened non-blocking and must be regular files |
 
 **Does not protect against:** root on the server; a stolen private key
 without FIDO2 (use FIDO2 keys for write access); rules that grant too much
 (use `check` and `explain`); allowed files that themselves contain personal
-data; hard links or bind mounts that make a sensitive file appear inside an
-allowed directory (rules apply to paths, not files: keep
-`fs.protected_hardlinks=1` and make sure the `pathlatch` user has no Unix
-access to sensitive files).
+data; bind mounts that make a sensitive directory appear inside an allowed
+one (rules apply to paths: make sure the `pathlatch` user has no Unix access
+to sensitive files); case-insensitive filesystems that Pathlatch cannot
+recognise: ZFS datasets with `casesensitivity=insensitive` or `mixed`, JFS
+created case-insensitive, and FUSE filesystems (such as `sshfs` or
+`mergerfs`) over a case-insensitive one. Do not serve those.
 
 ## Guarantees and their tests
 
@@ -230,20 +261,24 @@ Every guarantee above is tested. Run `go test -race ./...`.
 | --- | --- |
 | Default deny, deny wins, strongest grant applies, rules per identity | `internal/policy/policy_test.go` `TestCheck` |
 | `..` and symlink escapes are refused | `internal/fsguard/fsguard_test.go` `TestOpenRead`; `internal/sshd/sshd_test.go` `TestReadAndList` |
-| Symlink swap after the check cannot redirect the open (both kernel paths) | `TestSymlinkSwapAfterCheck`, `TestOpenNoFollowRejectsSymlinkComponents` |
+| Symlink swap after the check cannot redirect the open; no start without `openat2` | `TestSymlinkSwapAfterCheck`, `TestOpenNoFollowRejectsSymlinkComponents`, `TestNoOpenat2Refused`; `internal/cli` `TestServeChecksKernel` |
+| Case-insensitive filesystems are refused | `TestCaseInsensitiveFilesystemsRefused`, `TestCaseInsensitiveWriteAndLinkTarget`; `internal/cli` `TestCaseInsensitiveFilesystemChecked` |
+| Files with more than one hard link are refused | `TestHardLinksRefused` |
 | No existence oracle outside the rules, also through symlinks | `TestNoExistenceOracle`, `TestNoExistenceOracleThroughSymlink` |
 | Listings show only allowed entries | `TestListFiltersEntries`, `TestReadAndList` |
 | Append-only is enforced, also with concurrent writers | `TestAppendOnly`, `TestAppendRaceAcrossHandles`, `internal/sshd` `TestAppend` |
 | Create/overwrite only where `write` is granted; rename, delete, mkdir, symlink, link, chmod, chown refused | `TestOpenWrite`, `internal/sshd` `TestWrite` |
 | Public-key login only | `TestLoginRequiresKnownKey` |
 | FIDO2 keys need touch; the binary has a fixed SSH library | `internal/sshd` `TestFIDO2RequiresTouch`, `TestBuiltBinaryHasSafeCrypto`; `internal/cli` `TestServeChecksDependencies` |
-| Connection and session limits; `accept` errors do not stop the service | `TestMaxStartups`, `TestSessionChannelsLimited`, `TestAcceptErrorDoesNotStopServer` |
-| Pathlatch's own files are never served | `internal/policy` `TestProtectedPathsAlwaysDenied`; `internal/cli` `TestOwnFilesNeverReachable` |
+| Connection and session limits, per address and in all; back-off after failed handshakes; `accept` errors do not stop the service | `TestMaxStartups`, `TestUnauthenticatedPerAddressLimited`, `TestFailedHandshakesBackOff`, `TestTotalConnectionsLimited`, `TestSessionChannelsLimited`, `TestAcceptErrorDoesNotStopServer` |
+| Pathlatch's own files and directories are never served | `internal/policy` `TestProtectedPathsAlwaysDenied`, `TestProtectedDirsAlwaysDenied`; `internal/cli` `TestOwnFilesNeverReachable` |
+| No start with a configuration Pathlatch could change, or with capabilities; read-only mounts explained | `internal/config` `TestCheckPermissions`; `internal/cli` `TestServeChecksPermissions`, `TestServeChecksCapabilities`; `TestCapabilitiesRefused`, `TestReadOnlyMountHint` |
 | New files are not readable by other users | `TestNewFilesNotWorldReadable` |
 | Long paths and many `**` cannot exhaust the CPU | `TestOverlongPathsRefused`; `internal/glob` `TestDoubleStarMatchingIsLinear`, `TestMatcherAgreesWithReference` |
 | SFTP only: exec, shell, pty, other subsystems, forwarding refused | `TestOnlySFTPIsAvailable` |
 | Idle timeout and maximum session length | `TestIdleTimeout`, `TestMaxSession` |
-| Removing a key ends its sessions | `TestRemovedKeyEndsSession` |
+| Removing a key ends its sessions, also from a keys file with errors; rule changes apply to open files; every edit is noticed | `TestRemovedKeyEndsSession`, `internal/cli` `TestKeyRemovalAppliesDespiteErrors`, `internal/config` `TestValidKeysAndIntersect`, `TestFileStampSeesSameSizeEdit`; `internal/sshd` `TestRuleChangeAppliesToOpenHandles` |
+| No access without an audit entry; refusals are rate-limited in the log | `TestNoAccessWithoutAuditLog`, `TestDeniedEventsRateLimited` |
 | Invalid configuration: line-numbered errors, no start, old rules kept on reload | `internal/config/config_test.go`; `internal/cli/cli_test.go` `TestValidate`, `TestServeRefusesInvalidConfig`, `TestServeAndReload` |
 | Refuses to run as root | `TestServeRefusesRoot` |
 | Clients get no paths or rule details in errors | `internal/sftpfront` `TestClientErrorHidesDetails`, `TestReadAndList` |
@@ -252,7 +287,7 @@ Every guarantee above is tested. Run `go test -race ./...`.
 | Pattern matching never matches unclean paths; literals match only themselves | `internal/glob` fuzz tests |
 
 Security-critical code (`internal/policy`, `internal/glob`,
-`internal/fsguard`) is about 1,150 lines.
+`internal/fsguard`) is about 1,400 lines.
 
 ## Limitations of this version
 
@@ -262,16 +297,14 @@ Security-critical code (`internal/policy`, `internal/glob`,
 - No Landlock or seccomp self-restriction yet; use the systemd hardening in
   `deploy/pathlatch.service` and a dedicated Unix user.
 - No rename, so editors' "safe save" must be off.
-- No hash-chained audit log yet.
+- No hash-chained audit log yet: someone with write access to the log file
+  could edit it. Forward the log off the server (for example journald to a
+  remote syslog) if it must be tamper-evident.
 - Tested end to end with Go's SSH and SFTP clients, and manually with
   OpenSSH `sftp`; not yet with `sshfs` or graphical clients.
-- Changing the rules does not close files that are already open; removing
-  the key does. Changes are noticed by modification time and size.
-- Directories that live on case-insensitive filesystems (CIFS/SMB, vfat,
-  ext4 with casefold) must not be served: `deny` rules can be bypassed
-  there by changing letter case.
+- Pathlatch must be able to open every directory on the way to the served
+  files for reading, to check that none of them ignores case.
 - No MCP interface (planned as an adapter on the same core).
-- Releases are not yet signed and have no SBOM.
 
 ## Development
 
