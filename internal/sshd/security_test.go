@@ -702,3 +702,34 @@ func TestNoChangeWithoutAuditEntry(t *testing.T) {
 		})
 	}
 }
+
+// F-09 (review 2026-12-04): one identity cannot take every connection;
+// other identities still get in.
+func TestConnectionsPerIdentityLimited(t *testing.T) {
+	maxPerIdentity = 2
+	defer func() { maxPerIdentity = MaxConnsPerIdentity }()
+	e := setup(t, 0, 0)
+	var clients []*ssh.Client
+	for i := 0; i < 2; i++ {
+		c, err := e.dial(ssh.PublicKeys(e.anna))
+		if err != nil {
+			t.Fatalf("login %d: %v", i+1, err)
+		}
+		defer c.Close()
+		clients = append(clients, c)
+	}
+	// The third login of the same identity is closed once the server knows
+	// who it is.
+	if c, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		defer c.Close()
+		waitClosed(t, c, 3*time.Second)
+	}
+	waitLog(t, e, "too many connections for this identity")
+	agent, err := e.dial(ssh.PublicKeys(e.agent))
+	if err != nil {
+		t.Fatalf("another identity refused: %v", err)
+	}
+	agent.Close()
+	clients[0].Close()
+	dialEventually(t, e).Close()
+}

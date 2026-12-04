@@ -47,6 +47,9 @@ const (
 	MaxUnauthPerIP = 2
 	// MaxConns bounds all connections, authenticated or not.
 	MaxConns = 256
+	// MaxConnsPerIdentity bounds the sessions of one identity, so that one
+	// identity (or one stolen key) cannot take every connection.
+	MaxConnsPerIdentity = 16
 	// MaxBackoff is the longest an address must wait after failed
 	// handshakes; ForgetAfter is how long an address with no connections
 	// is remembered.
@@ -61,6 +64,8 @@ var (
 	// disables the back-off.
 	backoffBase = time.Second
 	maxConns    = MaxConns
+	// maxPerIdentity is MaxConnsPerIdentity; tests lower it.
+	maxPerIdentity = MaxConnsPerIdentity
 )
 
 // addrState is what the server remembers about one client address.
@@ -112,6 +117,7 @@ type Server struct {
 	// Copies of backoffBase and maxConns, taken by New.
 	backoffBase time.Duration
 	maxConns    int
+	maxPerID    int
 }
 
 // weakNames are parts of algorithm names that mark them as weak: SHA-1
@@ -162,7 +168,7 @@ func New(o Options) *Server {
 	}
 	s := &Server{opts: o, conns: map[*ssh.ServerConn]string{}, done: make(chan struct{}),
 		startups: make(chan struct{}, o.MaxStartups), addrs: map[string]*addrState{},
-		backoffBase: backoffBase, maxConns: maxConns}
+		backoffBase: backoffBase, maxConns: maxConns, maxPerID: maxPerIdentity}
 	s.keys.Store(o.Keys)
 	algs := algorithms()
 	s.cfg = &ssh.ServerConfig{
@@ -239,6 +245,17 @@ func (s *Server) SetKeys(k *config.Keys) {
 			c.Close()
 		}
 	}
+}
+
+// sessionsLocked counts the open sessions of identity id. s.mu is held.
+func (s *Server) sessionsLocked(id string) int {
+	n := 0
+	for c := range s.conns {
+		if c.Permissions.Extensions[extIdentity] == id {
+			n++
+		}
+	}
+	return n
 }
 
 // accepts reports whether k still accepts the key fp for identity id.
@@ -463,6 +480,16 @@ func (s *Server) handle(nc net.Conn, host string) {
 		s.opts.Log.Log(audit.Event{
 			Event: "session-revoked", Session: sid, Remote: remote, Identity: id, Key: fp,
 			Result: audit.OK, Reason: "key removed from keys file during login",
+		})
+		sconn.Close()
+		return
+	}
+	if n := s.sessionsLocked(id); n >= s.maxPerID {
+		s.mu.Unlock()
+		s.connClosed()
+		s.opts.Log.Log(audit.Event{
+			Event: "connect", Session: sid, Remote: remote, Identity: id, Key: fp, Result: audit.Denied,
+			Reason: fmt.Sprintf("too many connections for this identity (limit %d)", s.maxPerID),
 		})
 		sconn.Close()
 		return
