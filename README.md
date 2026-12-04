@@ -77,12 +77,13 @@ CGO_ENABLED=0 go build -trimpath -o pathlatch ./cmd/pathlatch
 # Install
 sudo install -m 0755 pathlatch /usr/local/bin/
 sudo useradd --system --home-dir /var/lib/pathlatch --shell /usr/sbin/nologin pathlatch
-sudo install -d -m 0755 /etc/pathlatch
-sudo install -m 0644 examples/pathlatch.conf examples/keys examples/rules /etc/pathlatch/
+sudo install -d -m 0750 -o root -g pathlatch /etc/pathlatch
+sudo install -m 0640 -o root -g pathlatch examples/pathlatch.conf examples/keys examples/rules /etc/pathlatch/
 
 # Edit /etc/pathlatch/keys and /etc/pathlatch/rules, then check them
-pathlatch validate -config /etc/pathlatch/pathlatch.conf
-pathlatch check -config /etc/pathlatch/pathlatch.conf anna
+# (as the service account, which is what can read them)
+sudo -u pathlatch pathlatch validate -config /etc/pathlatch/pathlatch.conf
+sudo -u pathlatch pathlatch check -config /etc/pathlatch/pathlatch.conf anna
 
 # Run as a systemd service
 sudo install -m 0644 deploy/pathlatch.service /etc/systemd/system/
@@ -99,8 +100,10 @@ barrier.
 Pathlatch refuses to start as root, or with any Linux capability. It also
 refuses a configuration it could change itself: the settings, keys and
 rules files and their directories must not be writable by the `pathlatch`
-user, its group or others (owned by root with mode 0644, as above, is
-right).
+user, its group or others. Owned by root, group `pathlatch`, with mode
+0640 for the files and 0750 for the directory, as above, is right: the
+service can read them, and other local users cannot see the identities
+and directory layout the rules reveal.
 
 The unit makes the whole filesystem read-only for Pathlatch
 (`ProtectSystem=strict`). If rules grant `write` or `append`, list those
