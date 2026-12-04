@@ -69,3 +69,17 @@ func TestNilLoggerIsSafe(t *testing.T) {
 	var l *Logger
 	l.Log(Event{Event: "x"})
 }
+
+// PL-13: client-controlled fields are cut to MaxFieldLen.
+func TestLongFieldsTruncated(t *testing.T) {
+	var b strings.Builder
+	l := New(&b)
+	long := strings.Repeat("a", 100_000)
+	l.Log(Event{Event: "open", Path: long, RealPath: long, User: long, Reason: long, Error: long})
+	if n := b.Len(); n > 6*MaxFieldLen+500 {
+		t.Errorf("log line is %d bytes", n)
+	}
+	if !strings.Contains(b.String(), "...[truncated]") {
+		t.Errorf("truncation not marked: %.200s", b.String())
+	}
+}
