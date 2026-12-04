@@ -242,7 +242,7 @@ func (g *Guard) OpenRead(id, p string) (*os.File, Resolved, error) {
 	if err != nil {
 		return nil, res, err
 	}
-	if err := requireRegular(f); err != nil {
+	if err := requireServable(f, "read"); err != nil {
 		f.Close()
 		return nil, res, err
 	}
@@ -321,7 +321,7 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	if err != nil {
 		return nil, res, err
 	}
-	if err := requireRegular(f); err != nil {
+	if err := requireServable(f, need.String()); err != nil {
 		f.Close()
 		return nil, res, err
 	}
@@ -380,13 +380,22 @@ func (w *appendWriter) Close() error                            { return w.f.Clo
 func (w *appendWriter) AppendOnly() bool                        { return true }
 func (w *appendWriter) Size() (int64, error)                    { return fileSize(w.f) }
 
-func requireRegular(f *os.File) error {
-	fi, err := f.Stat()
-	if err != nil {
+// hardLinkReason is why a file with several hard links is refused. A hard
+// link inside the rules to a file outside them would otherwise give access
+// to that file, and its other names cannot be found to check them.
+const hardLinkReason = "file has more than one hard link"
+
+// requireServable refuses anything but a regular file with one link.
+func requireServable(f *os.File, op string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return err
 	}
-	if !fi.Mode().IsRegular() {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return &os.PathError{Op: "open", Path: f.Name(), Err: errors.New("not a regular file")}
+	}
+	if st.Nlink > 1 {
+		return &DeniedError{Path: f.Name(), Op: op, Decision: policy.Decision{Reason: hardLinkReason}}
 	}
 	return nil
 }
@@ -421,6 +430,9 @@ func (g *Guard) checkVisible(id, real string, fi fs.FileInfo) (Resolved, error) 
 			return Resolved{Real: real, Decision: policy.Decision{Allowed: true, Reason: "directory leads to allowed files"}}, nil
 		}
 		d := policy.Decision{Reason: "no rule reaches into this directory"}
+		return Resolved{Real: real, Decision: d}, &DeniedError{Path: real, Op: "stat", Decision: d}
+	case fi.Mode().IsRegular() && links(fi) > 1:
+		d := policy.Decision{Reason: hardLinkReason}
 		return Resolved{Real: real, Decision: d}, &DeniedError{Path: real, Op: "stat", Decision: d}
 	case fi.Mode().IsRegular():
 		d := pol.Check(id, real, policy.OpRead)
@@ -533,7 +545,7 @@ func (g *Guard) openForMeta(id, p, op string) (*os.File, Resolved, error) {
 	if err != nil {
 		return nil, res, err
 	}
-	if err := requireRegular(f); err != nil {
+	if err := requireServable(f, op); err != nil {
 		f.Close()
 		return nil, res, err
 	}
@@ -560,7 +572,7 @@ func (g *Guard) Walk(id string, fn func(Access)) error {
 		}
 		seen[p] = true
 		fi, err := statNoFollow(real)
-		if err != nil || !fi.Mode().IsRegular() {
+		if err != nil || !fi.Mode().IsRegular() || links(fi) > 1 {
 			return
 		}
 		d := pol.Check(id, real, policy.OpRead)

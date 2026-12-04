@@ -179,3 +179,46 @@ func TestNoOpenat2Refused(t *testing.T) {
 		t.Error("file opened without openat2")
 	}
 }
+
+// PL-14: a hard link inside the rules to a file outside them gives no
+// access, because every file with more than one link is refused.
+func TestHardLinksRefused(t *testing.T) {
+	root := tree(t)
+	g := guardFor(t, root)
+	if err := os.Link(root+"/secret/personal.csv", root+"/public/hard.csv"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(root+"/secret/personal.csv", root+"/projects/hard.md"); err != nil {
+		t.Fatal(err)
+	}
+	if body, err := readAll(t, g, root+"/public/hard.csv"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("read through hard link: %q, %v; want permission denied", body, err)
+	}
+	if _, _, err := g.Stat("anna", root+"/public/hard.csv"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("stat hard link: %v, want permission denied", err)
+	}
+	infos, _, err := g.List("anna", root+"/public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fi := range infos {
+		if fi.Name() == "hard.csv" {
+			t.Error("hard link shown in listing")
+		}
+	}
+	if _, _, err := g.OpenWrite("anna", root+"/projects/hard.md", WriteFlags{}); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("write through hard link: %v, want permission denied", err)
+	}
+	if _, err := g.Truncate("anna", root+"/projects/hard.md", 0); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("truncate through hard link: %v, want permission denied", err)
+	}
+	g.Walk("anna", func(a Access) {
+		if strings.Contains(a.Path, "hard.") {
+			t.Errorf("check lists hard link %s", a.Path)
+		}
+	})
+	// Ordinary files are still served.
+	if _, err := readAll(t, g, root+"/public/a.txt"); err != nil {
+		t.Errorf("ordinary file: %v", err)
+	}
+}
