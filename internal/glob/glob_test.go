@@ -177,6 +177,22 @@ func FuzzMatchNoPanicNoDotDot(f *testing.F) {
 			t.Fatalf("%q matched unclean path %q", pat, name)
 		}
 		_ = p.CouldMatchBelow(name)
+		// Covers is Match on name or on one of its parent directories,
+		// and like Match never accepts an unclean path.
+		_, clean := split(name)
+		want := false
+		for n := name; clean; n = n[:strings.LastIndex(n, "/")] {
+			if p.Match(n) {
+				want = true
+				break
+			}
+			if strings.LastIndex(n, "/") <= 0 {
+				break
+			}
+		}
+		if got := p.Covers(name); got != want {
+			t.Fatalf("Covers(%q, %q) = %v, want %v", pat, name, got, want)
+		}
 	})
 }
 
@@ -204,4 +220,37 @@ func MustCompile(t *testing.T, p string) *Pattern {
 		t.Fatal(err)
 	}
 	return pat
+}
+
+// F-01 (review 2026-12-04_2): a deny rule naming a directory covers what is
+// in it.
+func TestCovers(t *testing.T) {
+	cases := []struct {
+		pat, name string
+		want      bool
+	}{
+		{"/srv/data/hr", "/srv/data/hr", true},
+		{"/srv/data/hr", "/srv/data/hr/a.csv", true},
+		{"/srv/data/hr", "/srv/data/hr/x/y/z", true},
+		{"/srv/data/hr", "/srv/data/hrx/a.csv", false},
+		{"/srv/data/hr", "/srv/data/hr.csv", false},
+		{"/srv/data/hr", "/srv/data", false},
+		{"/srv/data/hr", "/srv/other/hr/a", false},
+		{"/srv/*/private", "/srv/team/private/a/b", true},
+		{"/srv/*/private", "/srv/team/public/a", false},
+		{"/srv/**/tmp", "/srv/a/b/tmp/c", true},
+		{"/srv/**", "/srv", true},
+		{"/srv/*.md", "/srv/x.md/inner.txt", true},
+		{"/srv/*.md", "/srv/x.txt", false},
+		{"/srv/a", "/srv/a/../b", false},
+	}
+	for _, c := range cases {
+		p, err := Compile(c.pat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.Covers(c.name); got != c.want {
+			t.Errorf("Covers(%q, %q) = %v, want %v", c.pat, c.name, got, c.want)
+		}
+	}
 }

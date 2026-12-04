@@ -102,6 +102,45 @@ func (p *Pattern) Match(name string) bool {
 	return matchSegs(p.segs, segs)
 }
 
+// Covers reports whether name, or a directory above it, matches the
+// pattern. A deny rule uses it, so that denying a directory denies
+// everything in it.
+func (p *Pattern) Covers(name string) bool {
+	segs, ok := split(name)
+	if !ok {
+		return false
+	}
+	states := make([]bool, len(p.segs)+1)
+	states[0] = true
+	closeOver(p.segs, states)
+	next := make([]bool, len(p.segs)+1)
+	for _, s := range segs {
+		clear(next)
+		alive := false
+		for i, on := range states[:len(p.segs)] {
+			if !on {
+				continue
+			}
+			if p.segs[i] == "**" {
+				next[i] = true
+				alive = true
+			} else if MatchSegment(p.segs[i], s) {
+				next[i+1] = true
+				alive = true
+			}
+		}
+		if !alive {
+			return false
+		}
+		closeOver(p.segs, next)
+		if next[len(p.segs)] {
+			return true
+		}
+		states, next = next, states
+	}
+	return false
+}
+
 // CouldMatchBelow reports whether some path strictly below the directory dir
 // could match the pattern. It is used to decide which directories are shown
 // so that a user can navigate to the files their rules allow.

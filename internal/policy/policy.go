@@ -125,7 +125,8 @@ func (e *Engine) isProtected(path string) bool {
 // that grants or denies it. Semantics:
 //
 //  1. anything that matches no rule is denied;
-//  2. a matching deny rule always wins;
+//  2. a matching deny rule always wins; a deny rule also matches
+//     everything inside a directory it matches;
 //  3. otherwise the strongest matching grant applies (write > append > read).
 func (e *Engine) Effective(identity, path string) (config.Perm, *config.Rule) {
 	if e == nil || e.rules == nil {
@@ -139,11 +140,14 @@ func (e *Engine) Effective(identity, path string) (config.Perm, *config.Rule) {
 	rules := e.rules.ByIdentity[identity]
 	for i := range rules {
 		r := &rules[i]
-		if !r.Pattern.Match(path) {
+		if r.Perm == config.PermDeny {
+			if r.Pattern.Covers(path) {
+				return config.PermDeny, r
+			}
 			continue
 		}
-		if r.Perm == config.PermDeny {
-			return config.PermDeny, r
+		if !r.Pattern.Match(path) {
+			continue
 		}
 		if r.Perm > best {
 			best, bestRule = r.Perm, r
@@ -173,8 +177,8 @@ func (e *Engine) Check(identity, path string, op Op) Decision {
 }
 
 // DirVisible reports whether directory dir should be shown to identity:
-// true when some grant could match a path below it and no deny rule of the
-// form ".../**" covers the whole directory.
+// true when some grant could match a path below it and no deny rule
+// matches the directory or a directory above it.
 func (e *Engine) DirVisible(identity, dir string) bool {
 	if e == nil || e.rules == nil || e.isProtected(dir) {
 		return false
@@ -182,7 +186,7 @@ func (e *Engine) DirVisible(identity, dir string) bool {
 	rules := e.rules.ByIdentity[identity]
 	for i := range rules {
 		r := &rules[i]
-		if r.Perm == config.PermDeny && strings.HasSuffix(r.Pattern.String(), "/**") && r.Pattern.Match(dir) {
+		if r.Perm == config.PermDeny && r.Pattern.Covers(dir) {
 			return false
 		}
 	}

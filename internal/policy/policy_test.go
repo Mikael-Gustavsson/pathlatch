@@ -196,3 +196,57 @@ func TestProtectedDirsAlwaysDenied(t *testing.T) {
 		t.Error("parent of a protected directory hidden")
 	}
 }
+
+// TestDenyDirectoryCoversContents is review finding F-01 (2026-12-04_2): a
+// deny rule naming a directory, without "/**", must also deny everything in
+// it, and hide the directory, even when a broader grant matches the files.
+func TestDenyDirectoryCoversContents(t *testing.T) {
+	r, err := config.ParseRules("rules", []byte(`
+[anna]
+read    /srv/data/**
+write   /srv/data/shared/**
+deny    /srv/data/hr
+deny    /srv/data/shared/*/private
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := New(r)
+	cases := []struct {
+		path    string
+		op      Op
+		allowed bool
+	}{
+		{"/srv/data/hr", OpRead, false},
+		{"/srv/data/hr/patient.csv", OpRead, false},
+		{"/srv/data/hr/2026/salaries.csv", OpRead, false},
+		{"/srv/data/shared/team/private/notes.md", OpWrite, false},
+		{"/srv/data/shared/team/private/sub/notes.md", OpRead, false},
+		// only the named directory: siblings and look-alike names stay allowed
+		{"/srv/data/hr.txt", OpRead, true},
+		{"/srv/data/hrx/a.csv", OpRead, true},
+		{"/srv/data/other/hr/a.csv", OpRead, true},
+		{"/srv/data/shared/team/public/notes.md", OpWrite, true},
+	}
+	for _, c := range cases {
+		d := e.Check("anna", c.path, c.op)
+		if d.Allowed != c.allowed {
+			t.Errorf("%s %s: allowed=%v want %v (%s)", c.op, c.path, d.Allowed, c.allowed, d.Reason)
+		}
+		if !c.allowed && (d.Rule == nil || d.Rule.Perm != config.PermDeny) {
+			t.Errorf("%s %s: not decided by a deny rule (%s)", c.op, c.path, d.Reason)
+		}
+	}
+	for dir, want := range map[string]bool{
+		"/srv/data":                     true,
+		"/srv/data/hr":                  false,
+		"/srv/data/hr/2026":             false,
+		"/srv/data/shared/team/private": false,
+		"/srv/data/shared/team/public":  true,
+		"/srv/data/other/hr":            true,
+	} {
+		if got := e.DirVisible("anna", dir); got != want {
+			t.Errorf("DirVisible(anna, %q) = %v, want %v", dir, got, want)
+		}
+	}
+}

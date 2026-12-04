@@ -9,6 +9,7 @@
 #
 # Anything that matches no rule is denied. If several rules match, deny wins;
 # otherwise the strongest permission applies (write > append > read).
+# A deny on a directory also covers everything in it.
 #
 # Paths are absolute. In a path:
 #   *    matches any characters within one directory level
