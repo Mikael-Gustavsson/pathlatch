@@ -16,6 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write     # build provenance attestation (Sigstore)
+      attestations: write
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -27,6 +29,7 @@ jobs:
       - name: build and package
         run: |
           set -euo pipefail
+          go install github.com/CycloneDX/cyclonedx-gomod/cmd/cyclonedx-gomod@v1.12.0
           mkdir -p dist
           for arch in amd64 arm64; do
             name="pathlatch-${TAG}-linux-${arch}"
@@ -38,16 +41,26 @@ jobs:
             sed "s|^VERSION=vX.Y.Z .*|VERSION=${TAG}|" docs/GETTING_STARTED.md > "dist/${name}/GETTING_STARTED.md"
             cp -r examples deploy "dist/${name}/"
             tar -C dist -czf "dist/${name}.tar.gz" --owner=0 --group=0 "${name}"
+            # CycloneDX SBOM of the modules compiled into the binary, read
+            # from the binary itself. GOOS/GOARCH label the target.
+            GOOS=linux GOARCH=$arch "$(go env GOPATH)/bin/cyclonedx-gomod" bin -json -licenses=false -version "${TAG}" -output "dist/${name}.cdx.json" "dist/${name}/pathlatch"
           done
           ./dist/pathlatch-${TAG}-linux-amd64/pathlatch version
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz *.cdx.json > SHA256SUMS && cat SHA256SUMS)
+
+      - name: attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*/pathlatch
 
       - name: release notes
         run: |
           {
             echo "Pathlatch ${TAG}: a single static Linux binary that serves selected files over SFTP according to a plain-text rules file."
             echo
-            echo "**Assets:** \`pathlatch-${TAG}-linux-amd64.tar.gz\`, \`pathlatch-${TAG}-linux-arm64.tar.gz\` (binary, README, LICENSE, examples/, deploy/pathlatch.service, GETTING_STARTED.md) and \`SHA256SUMS\`."
+            echo "**Assets:** \`pathlatch-${TAG}-linux-amd64.tar.gz\`, \`pathlatch-${TAG}-linux-arm64.tar.gz\` (binary, README, LICENSE, examples/, deploy/pathlatch.service, GETTING_STARTED.md), a CycloneDX SBOM per archive (\`.cdx.json\`) and \`SHA256SUMS\`. Archives and binaries carry a signed build provenance attestation: \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
             echo
             sed -e "s|^VERSION=vX.Y.Z .*|VERSION=${TAG}|" -e '1s/^# .*/## Getting started/' docs/GETTING_STARTED.md
           } > dist/NOTES.md
@@ -60,4 +73,4 @@ jobs:
             --title "Pathlatch ${TAG}" \
             --notes-file dist/NOTES.md \
             --prerelease \
-            dist/*.tar.gz dist/SHA256SUMS
+            dist/*.tar.gz dist/*.cdx.json dist/SHA256SUMS

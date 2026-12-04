@@ -24,6 +24,18 @@ cd "pathlatch-$VERSION-linux-$ARCH"
 ./pathlatch version
 ```
 
+`SHA256SUMS` only shows that the download is intact. To check that the
+archive was built by this repository's release workflow from the tagged
+source, verify its signed build provenance with the GitHub CLI:
+
+```sh
+gh attestation verify "pathlatch-$VERSION-linux-$ARCH.tar.gz" --repo Mikael-Gustavsson/pathlatch
+```
+
+Each release also has a CycloneDX SBOM per archive
+(`pathlatch-$VERSION-linux-$ARCH.cdx.json`) listing the Go modules
+compiled into the binary, for vulnerability scanners.
+
 The archive contains the static `pathlatch` binary, this guide, the
 README, the licence, commented example configuration (`examples/`) and a
 hardened systemd unit (`deploy/pathlatch.service`).
