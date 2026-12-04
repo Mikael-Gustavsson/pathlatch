@@ -21,10 +21,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -115,11 +113,26 @@ func resolveParent(clean string) (string, error) {
 	return path.Join(realDir, base), nil
 }
 
-// forceFallback makes openNoFollow use the /proc verification path even
-// where openat2 is available. Tests use it to cover both code paths.
-var forceFallback atomic.Bool
+// openat2 is the system call; tests replace it.
+var openat2 = unix.Openat2
 
-var openat2Unavailable atomic.Bool
+// CheckKernel reports whether the kernel has openat2 (Linux 5.6 or later),
+// which Pathlatch needs to open exactly the path it checked. There is no
+// weaker fallback: on an older kernel Pathlatch does not start.
+func CheckKernel() error {
+	fd, err := openat2(unix.AT_FDCWD, "/", &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) {
+			return errors.New("the kernel lacks openat2 (Linux 5.6 or later is required)")
+		}
+		return fmt.Errorf("openat2: %w", err)
+	}
+	unix.Close(fd)
+	return nil
+}
 
 // openNoFollow opens an already resolved absolute path without following
 // any symlink in any component.
@@ -135,42 +148,21 @@ func openNoFollow(real string, flags int, mode uint32) (*os.File, error) {
 	if flags&unix.O_CREAT == 0 {
 		mode = 0 // openat2 rejects a mode without O_CREAT
 	}
-	finish := func(fd int) (*os.File, error) {
-		if flags&unix.O_PATH == 0 {
-			if err := unix.SetNonblock(fd, false); err != nil {
-				unix.Close(fd)
-				return nil, err
-			}
-		}
-		return os.NewFile(uintptr(fd), real), nil
-	}
-	if !forceFallback.Load() && !openat2Unavailable.Load() {
-		fd, err := unix.Openat2(unix.AT_FDCWD, real, &unix.OpenHow{
-			Flags:   uint64(flags),
-			Mode:    uint64(mode),
-			Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-		})
-		if err == nil {
-			return finish(fd)
-		}
-		if !errors.Is(err, unix.ENOSYS) {
-			return nil, &os.PathError{Op: "open", Path: real, Err: err}
-		}
-		openat2Unavailable.Store(true)
-	}
-	// Fallback for kernels without openat2 (before 5.6): refuse a symlink in
-	// the last component, then check through /proc that the descriptor
-	// really refers to the path that was checked.
-	fd, err := unix.Open(real, flags|unix.O_NOFOLLOW, mode)
+	fd, err := openat2(unix.AT_FDCWD, real, &unix.OpenHow{
+		Flags:   uint64(flags),
+		Mode:    uint64(mode),
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: real, Err: err}
 	}
-	actual, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
-	if err != nil || actual != real {
-		unix.Close(fd)
-		return nil, &os.PathError{Op: "open", Path: real, Err: syscall.ELOOP}
+	if flags&unix.O_PATH == 0 {
+		if err := unix.SetNonblock(fd, false); err != nil {
+			unix.Close(fd)
+			return nil, err
+		}
 	}
-	return finish(fd)
+	return os.NewFile(uintptr(fd), real), nil
 }
 
 // statNoFollow returns information about an already resolved path.
@@ -197,6 +189,9 @@ func (g *Guard) denyOrMissing(id, clean, op string, resolveErr error) error {
 		if real, ok := resolveMissing(clean); ok {
 			pol := g.Policy()
 			if pol.Check(id, real, policy.OpRead).Allowed || pol.DirVisible(id, real) {
+				if err := checkCase(real, false, op); err != nil {
+					return err
+				}
 				return fs.ErrNotExist
 			}
 		}
@@ -246,11 +241,14 @@ func (g *Guard) OpenRead(id, p string) (*os.File, Resolved, error) {
 	if !d.Allowed {
 		return nil, res, &DeniedError{Path: real, Op: "read", Decision: d}
 	}
+	if err := checkCase(real, false, "read"); err != nil {
+		return nil, res, err
+	}
 	f, err := openNoFollow(real, unix.O_RDONLY, 0)
 	if err != nil {
 		return nil, res, err
 	}
-	if err := requireRegular(f); err != nil {
+	if err := requireServable(f, "read"); err != nil {
 		f.Close()
 		return nil, res, err
 	}
@@ -305,6 +303,9 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	if !d.Allowed {
 		return nil, res, &DeniedError{Path: real, Op: need.String(), Decision: d}
 	}
+	if err := checkCase(real, false, need.String()); err != nil {
+		return nil, res, err
+	}
 	if exists && wf.Excl {
 		return nil, res, fs.ErrExist
 	}
@@ -327,9 +328,9 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	}
 	f, err := openNoFollow(real, flags, NewFileMode)
 	if err != nil {
-		return nil, res, err
+		return nil, res, readOnlyHint(err)
 	}
-	if err := requireRegular(f); err != nil {
+	if err := requireServable(f, need.String()); err != nil {
 		f.Close()
 		return nil, res, err
 	}
@@ -388,13 +389,22 @@ func (w *appendWriter) Close() error                            { return w.f.Clo
 func (w *appendWriter) AppendOnly() bool                        { return true }
 func (w *appendWriter) Size() (int64, error)                    { return fileSize(w.f) }
 
-func requireRegular(f *os.File) error {
-	fi, err := f.Stat()
-	if err != nil {
+// hardLinkReason is why a file with several hard links is refused. A hard
+// link inside the rules to a file outside them would otherwise give access
+// to that file, and its other names cannot be found to check them.
+const hardLinkReason = "file has more than one hard link"
+
+// requireServable refuses anything but a regular file with one link.
+func requireServable(f *os.File, op string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return err
 	}
-	if !fi.Mode().IsRegular() {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return &os.PathError{Op: "open", Path: f.Name(), Err: errors.New("not a regular file")}
+	}
+	if st.Nlink > 1 {
+		return &DeniedError{Path: f.Name(), Op: op, Decision: policy.Decision{Reason: hardLinkReason}}
 	}
 	return nil
 }
@@ -409,6 +419,9 @@ func (g *Guard) Stat(id, p string) (fs.FileInfo, Resolved, error) {
 	real, err := resolve(clean)
 	if err != nil {
 		return nil, Resolved{Real: clean}, g.denyOrMissing(id, clean, "stat", err)
+	}
+	if err := checkCase(real, false, "stat"); err != nil {
+		return nil, Resolved{Real: real}, err
 	}
 	fi, err := statNoFollow(real)
 	if err != nil {
@@ -429,6 +442,9 @@ func (g *Guard) checkVisible(id, real string, fi fs.FileInfo) (Resolved, error) 
 			return Resolved{Real: real, Decision: policy.Decision{Allowed: true, Reason: "directory leads to allowed files"}}, nil
 		}
 		d := policy.Decision{Reason: "no rule reaches into this directory"}
+		return Resolved{Real: real, Decision: d}, &DeniedError{Path: real, Op: "stat", Decision: d}
+	case fi.Mode().IsRegular() && links(fi) > 1:
+		d := policy.Decision{Reason: hardLinkReason}
 		return Resolved{Real: real, Decision: d}, &DeniedError{Path: real, Op: "stat", Decision: d}
 	case fi.Mode().IsRegular():
 		d := pol.Check(id, real, policy.OpRead)
@@ -458,6 +474,9 @@ func (g *Guard) List(id, p string) ([]fs.FileInfo, Resolved, error) {
 	if err != nil {
 		return nil, Resolved{Real: real}, err
 	}
+	if err := checkCase(real, fi.IsDir(), "list"); err != nil {
+		return nil, Resolved{Real: real}, err
+	}
 	if !fi.IsDir() {
 		res, err := g.checkVisible(id, real, fi)
 		if err != nil {
@@ -484,7 +503,7 @@ func (g *Guard) List(id, p string) ([]fs.FileInfo, Resolved, error) {
 		target := child
 		if e.Type()&fs.ModeSymlink != 0 {
 			t, err := resolve(child)
-			if err != nil {
+			if err != nil || checkCase(t, false, "list") != nil {
 				continue
 			}
 			target = t
@@ -537,11 +556,14 @@ func (g *Guard) openForMeta(id, p, op string) (*os.File, Resolved, error) {
 	if !d.Allowed {
 		return nil, res, &DeniedError{Path: real, Op: op, Decision: d}
 	}
-	f, err := openNoFollow(real, unix.O_WRONLY, 0)
-	if err != nil {
+	if err := checkCase(real, false, op); err != nil {
 		return nil, res, err
 	}
-	if err := requireRegular(f); err != nil {
+	f, err := openNoFollow(real, unix.O_WRONLY, 0)
+	if err != nil {
+		return nil, res, readOnlyHint(err)
+	}
+	if err := requireServable(f, op); err != nil {
 		f.Close()
 		return nil, res, err
 	}
@@ -568,7 +590,7 @@ func (g *Guard) Walk(id string, fn func(Access)) error {
 		}
 		seen[p] = true
 		fi, err := statNoFollow(real)
-		if err != nil || !fi.Mode().IsRegular() {
+		if err != nil || !fi.Mode().IsRegular() || links(fi) > 1 || checkCase(real, false, "check") != nil {
 			return
 		}
 		d := pol.Check(id, real, policy.OpRead)
@@ -640,4 +662,49 @@ func (g *Guard) Explain(id, p string) Explanation {
 func Exists(p string) bool {
 	_, err := os.Lstat(p)
 	return err == nil
+}
+
+// Recheck asks the current policy again whether identity may still perform
+// op on the resolved path real of a file opened earlier. It is called
+// before every read and write on an open handle, so that a rule change
+// takes effect at once and not only for files opened after it.
+func (g *Guard) Recheck(id, real string, op policy.Op) error {
+	d := g.Policy().Check(id, real, op)
+	if d.Allowed {
+		return nil
+	}
+	d.Reason = "rules changed while the file was open: " + d.Reason
+	return &DeniedError{Path: real, Op: op.String(), Decision: d}
+}
+
+// capget is the system call; tests replace it.
+var capget = unix.Capget
+
+// CheckCapabilities refuses to run with any Linux capability in the
+// effective or permitted set. CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH
+// would let Pathlatch read files that the operating system would otherwise
+// keep from it, removing the second line of defence behind the rules.
+func CheckCapabilities() error {
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := capget(&hdr, &data[0]); err != nil {
+		return fmt.Errorf("cannot read the process's capabilities: %w", err)
+	}
+	eff := uint64(data[1].Effective)<<32 | uint64(data[0].Effective)
+	perm := uint64(data[1].Permitted)<<32 | uint64(data[0].Permitted)
+	if eff|perm != 0 {
+		return fmt.Errorf("the process has Linux capabilities (effective %#x, permitted %#x); "+
+			"run pathlatch with CapabilityBoundingSet= and AmbientCapabilities= empty, as in deploy/pathlatch.service", eff, perm)
+	}
+	return nil
+}
+
+// readOnlyHint explains a write refused by a read-only mount: under
+// systemd with ProtectSystem=strict, only directories listed in
+// ReadWritePaths= can be written.
+func readOnlyHint(err error) error {
+	if errors.Is(err, unix.EROFS) {
+		return fmt.Errorf("%w (under systemd with ProtectSystem=strict, add the directory to ReadWritePaths= in the unit)", err)
+	}
+	return err
 }

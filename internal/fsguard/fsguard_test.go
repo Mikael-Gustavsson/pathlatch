@@ -78,16 +78,6 @@ append ROOT/logs/*.log
 	return New(policy.New(r))
 }
 
-// bothModes runs f with openat2 and with the /proc fallback.
-func bothModes(t *testing.T, f func(t *testing.T)) {
-	t.Run("openat2", func(t *testing.T) { f(t) })
-	t.Run("fallback", func(t *testing.T) {
-		forceFallback.Store(true)
-		defer forceFallback.Store(false)
-		f(t)
-	})
-}
-
 func readAll(t *testing.T, g *Guard, p string) (string, error) {
 	t.Helper()
 	f, _, err := g.OpenRead("anna", p)
@@ -100,38 +90,36 @@ func readAll(t *testing.T, g *Guard, p string) (string, error) {
 }
 
 func TestOpenRead(t *testing.T) {
-	bothModes(t, func(t *testing.T) {
-		root := tree(t)
-		g := guardFor(t, root)
-		if got, err := readAll(t, g, root+"/public/a.txt"); err != nil || got != "public a" {
-			t.Fatalf("allowed read: %q, %v", got, err)
+	root := tree(t)
+	g := guardFor(t, root)
+	if got, err := readAll(t, g, root+"/public/a.txt"); err != nil || got != "public a" {
+		t.Fatalf("allowed read: %q, %v", got, err)
+	}
+	if got, err := readAll(t, g, root+"/projects/plan.md"); err != nil || got != "plan" {
+		t.Fatalf("write implies read: %q, %v", got, err)
+	}
+	denied := []string{
+		root + "/secret/personal.csv",                   // no rule
+		root + "/public/../secret/personal.csv",         // .. traversal
+		root + "/public/deep/../../secret/personal.csv", // deeper traversal
+		root + "/public/link-to-secret",                 // symlink escape
+		root + "/public/dirlink/personal.csv",           // directory symlink escape
+		root + "/projects/internal-x.md",                // deny rule
+		"/etc/passwd",
+	}
+	for _, p := range denied {
+		if _, err := readAll(t, g, p); !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("read %s: err = %v, want permission denied", p, err)
 		}
-		if got, err := readAll(t, g, root+"/projects/plan.md"); err != nil || got != "plan" {
-			t.Fatalf("write implies read: %q, %v", got, err)
-		}
-		denied := []string{
-			root + "/secret/personal.csv",                   // no rule
-			root + "/public/../secret/personal.csv",         // .. traversal
-			root + "/public/deep/../../secret/personal.csv", // deeper traversal
-			root + "/public/link-to-secret",                 // symlink escape
-			root + "/public/dirlink/personal.csv",           // directory symlink escape
-			root + "/projects/internal-x.md",                // deny rule
-			"/etc/passwd",
-		}
-		for _, p := range denied {
-			if _, err := readAll(t, g, p); !errors.Is(err, fs.ErrPermission) {
-				t.Errorf("read %s: err = %v, want permission denied", p, err)
-			}
-		}
-		// A symlink whose target is allowed is followed.
-		if got, err := readAll(t, g, root+"/public/link-to-plan"); err != nil || got != "plan" {
-			t.Errorf("symlink to allowed file: %q, %v", got, err)
-		}
-		// Reading a directory as a file fails.
-		if _, err := readAll(t, g, root+"/public/deep"); err == nil {
-			t.Error("opened a directory for reading")
-		}
-	})
+	}
+	// A symlink whose target is allowed is followed.
+	if got, err := readAll(t, g, root+"/public/link-to-plan"); err != nil || got != "plan" {
+		t.Errorf("symlink to allowed file: %q, %v", got, err)
+	}
+	// Reading a directory as a file fails.
+	if _, err := readAll(t, g, root+"/public/deep"); err == nil {
+		t.Error("opened a directory for reading")
+	}
 }
 
 func TestNoExistenceOracle(t *testing.T) {
@@ -150,53 +138,49 @@ func TestNoExistenceOracle(t *testing.T) {
 }
 
 func TestOpenNoFollowRejectsSymlinkComponents(t *testing.T) {
-	bothModes(t, func(t *testing.T) {
-		root := tree(t)
-		// A path that was resolved earlier but now goes through a symlink
-		// (as after a swap) must not be opened.
-		for _, p := range []string{root + "/public/link-to-plan", root + "/public/dirlink/personal.csv"} {
-			if f, err := openNoFollow(p, unix.O_RDONLY, 0); err == nil {
-				f.Close()
-				t.Errorf("openNoFollow(%s) followed a symlink", p)
-			}
+	root := tree(t)
+	// A path that was resolved earlier but now goes through a symlink
+	// (as after a swap) must not be opened.
+	for _, p := range []string{root + "/public/link-to-plan", root + "/public/dirlink/personal.csv"} {
+		if f, err := openNoFollow(p, unix.O_RDONLY, 0); err == nil {
+			f.Close()
+			t.Errorf("openNoFollow(%s) followed a symlink", p)
 		}
-		f, err := openNoFollow(root+"/public/a.txt", unix.O_RDONLY, 0)
-		if err != nil {
-			t.Fatalf("plain file: %v", err)
-		}
-		f.Close()
-	})
+	}
+	f, err := openNoFollow(root+"/public/a.txt", unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatalf("plain file: %v", err)
+	}
+	f.Close()
 }
 
 func TestSymlinkSwapAfterCheck(t *testing.T) {
 	// Simulate the race: a directory that was checked is replaced by a
 	// symlink to the secret directory before the file is opened.
-	bothModes(t, func(t *testing.T) {
-		root := tree(t)
-		checked := root + "/public/deep/b.txt"
-		if err := os.Rename(root+"/public/deep", root+"/public/deep-old"); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("../secret", root+"/public/deep"); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink("personal.csv", root+"/secret/b.txt"); err != nil {
-			t.Fatal(err)
-		}
-		if f, err := openNoFollow(checked, unix.O_RDONLY, 0); err == nil {
-			f.Close()
-			t.Fatal("opened a file through a swapped-in symlink")
-		}
-		// Same, with a regular file at the end of the path: only the
-		// middle component is a symlink.
-		if err := os.WriteFile(root+"/secret/c.txt", []byte("secret"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if f, err := openNoFollow(root+"/public/deep/c.txt", unix.O_RDONLY, 0); err == nil {
-			f.Close()
-			t.Fatal("opened a file through a swapped-in directory symlink")
-		}
-	})
+	root := tree(t)
+	checked := root + "/public/deep/b.txt"
+	if err := os.Rename(root+"/public/deep", root+"/public/deep-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../secret", root+"/public/deep"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("personal.csv", root+"/secret/b.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openNoFollow(checked, unix.O_RDONLY, 0); err == nil {
+		f.Close()
+		t.Fatal("opened a file through a swapped-in symlink")
+	}
+	// Same, with a regular file at the end of the path: only the
+	// middle component is a symlink.
+	if err := os.WriteFile(root+"/secret/c.txt", []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openNoFollow(root+"/public/deep/c.txt", unix.O_RDONLY, 0); err == nil {
+		f.Close()
+		t.Fatal("opened a file through a swapped-in directory symlink")
+	}
 }
 
 func TestOpenWrite(t *testing.T) {
@@ -333,30 +317,28 @@ func names(infos []fs.FileInfo) []string {
 }
 
 func TestListFiltersEntries(t *testing.T) {
-	bothModes(t, func(t *testing.T) {
-		root := tree(t)
-		g := guardFor(t, root)
-		cases := map[string]string{
-			root:               "logs/ projects/ public/",
-			root + "/public":   "a.txt deep/ link-to-plan",
-			root + "/projects": "plan.md",
-			root + "/logs":     "app.log",
+	root := tree(t)
+	g := guardFor(t, root)
+	cases := map[string]string{
+		root:               "logs/ projects/ public/",
+		root + "/public":   "a.txt deep/ link-to-plan",
+		root + "/projects": "plan.md",
+		root + "/logs":     "app.log",
+	}
+	for dir, want := range cases {
+		infos, _, err := g.List("anna", dir)
+		if err != nil {
+			t.Fatalf("List(%s): %v", dir, err)
 		}
-		for dir, want := range cases {
-			infos, _, err := g.List("anna", dir)
-			if err != nil {
-				t.Fatalf("List(%s): %v", dir, err)
-			}
-			if got := strings.Join(names(infos), " "); got != want {
-				t.Errorf("List(%s) = %q, want %q", dir, got, want)
-			}
+		if got := strings.Join(names(infos), " "); got != want {
+			t.Errorf("List(%s) = %q, want %q", dir, got, want)
 		}
-		for _, dir := range []string{root + "/secret", root + "/projects/sub", root + "/public/dirlink", "/etc"} {
-			if _, _, err := g.List("anna", dir); !errors.Is(err, fs.ErrPermission) {
-				t.Errorf("List(%s): %v, want permission denied", dir, err)
-			}
+	}
+	for _, dir := range []string{root + "/secret", root + "/projects/sub", root + "/public/dirlink", "/etc"} {
+		if _, _, err := g.List("anna", dir); !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("List(%s): %v, want permission denied", dir, err)
 		}
-	})
+	}
 }
 
 func TestStat(t *testing.T) {

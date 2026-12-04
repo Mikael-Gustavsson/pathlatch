@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +56,8 @@ type Logger struct {
 	mu  sync.Mutex
 	out []io.Writer
 	now func() time.Time
+	// failing is set while the last write to some writer failed.
+	failing atomic.Bool
 }
 
 // New returns a logger writing to every writer in out.
@@ -62,12 +65,12 @@ func New(out ...io.Writer) *Logger {
 	return &Logger{out: out, now: time.Now}
 }
 
-// Log writes one event. The time is filled in if empty. Write errors are
-// ignored so that a full disk cannot stop the service from refusing
-// access; journald or the log file's owner must watch for that.
-func (l *Logger) Log(e Event) {
+// Log writes one event. The time is filled in if empty. It returns an
+// error if any writer failed; callers must then refuse the access the
+// event records (see Failing).
+func (l *Logger) Log(e Event) error {
 	if l == nil {
-		return
+		return nil
 	}
 	if e.Time == "" {
 		e.Time = l.now().UTC().Format(time.RFC3339Nano)
@@ -76,12 +79,21 @@ func (l *Logger) Log(e Event) {
 	e.Reason, e.Error = truncate(e.Reason), truncate(e.Error)
 	b, err := json.Marshal(e)
 	if err != nil {
-		return
+		return err
 	}
 	b = append(b, '\n')
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	var first error
 	for _, w := range l.out {
-		_, _ = w.Write(b)
+		if _, err := w.Write(b); err != nil && first == nil {
+			first = err
+		}
 	}
+	l.failing.Store(first != nil)
+	return first
 }
+
+// Failing reports whether the last event could not be written. The next
+// successful write clears it.
+func (l *Logger) Failing() bool { return l != nil && l.failing.Load() }

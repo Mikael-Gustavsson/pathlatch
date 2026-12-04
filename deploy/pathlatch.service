@@ -13,9 +13,15 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5s
 
-# Defence in depth. Pathlatch needs to read and write the served files, so
-# the filesystem is not made read-only here; restrict it further with
-# ReadOnlyPaths= / InaccessiblePaths= for directories it must never touch.
+# Defence in depth. The whole filesystem is read-only for Pathlatch except
+# its state and log directories. To allow writes through "write" and
+# "append" rules, list the directories here (a write refused by a
+# read-only mount is logged with a hint about this setting):
+ProtectSystem=strict
+#ReadWritePaths=/srv/data/projects /srv/data/logs
+# Directories Pathlatch must never touch, whatever the rules say, can be
+# hidden from it completely:
+#InaccessiblePaths=/srv/data/hr
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes

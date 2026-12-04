@@ -166,8 +166,13 @@ func TestLoginRequiresKnownKey(t *testing.T) {
 		t.Fatalf("known key refused: %v", err)
 	}
 	c.Close()
-	if !strings.Contains(e.log.String(), `"event":"login"`) || !strings.Contains(e.log.String(), `"identity":"anna"`) {
-		t.Errorf("login not logged:\n%s", e.log)
+	// The server logs after the handshake, so the client may finish first.
+	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(e.log.String(), `"event":"login"`) ||
+		!strings.Contains(e.log.String(), `"identity":"anna"`); {
+		if time.Now().After(deadline) {
+			t.Fatalf("login not logged:\n%s", e.log)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

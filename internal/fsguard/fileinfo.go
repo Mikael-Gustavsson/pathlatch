@@ -15,6 +15,7 @@ type statInfo struct {
 	atime time.Time
 	uid   uint32
 	gid   uint32
+	nlink uint64
 }
 
 func fileInfo(name string, st *unix.Stat_t) fs.FileInfo {
@@ -44,6 +45,7 @@ func fileInfo(name string, st *unix.Stat_t) fs.FileInfo {
 		atime: time.Unix(st.Atim.Sec, st.Atim.Nsec),
 		uid:   st.Uid,
 		gid:   st.Gid,
+		nlink: uint64(st.Nlink),
 	}
 }
 
@@ -53,6 +55,18 @@ func (s *statInfo) Mode() fs.FileMode  { return s.mode }
 func (s *statInfo) ModTime() time.Time { return s.mtime }
 func (s *statInfo) IsDir() bool        { return s.mode.IsDir() }
 func (s *statInfo) Sys() any           { return nil }
+
+// links returns the number of hard links of a FileInfo made by fileInfo,
+// or 1 for any other FileInfo.
+func links(fi fs.FileInfo) uint64 {
+	if s, ok := fi.(*statInfo); ok {
+		return s.nlink
+	}
+	if r, ok := fi.(renamedInfo); ok {
+		return links(r.FileInfo)
+	}
+	return 1
+}
 
 // AccessTime returns the last access time.
 func (s *statInfo) AccessTime() time.Time { return s.atime }

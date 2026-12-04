@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/Mikael-Gustavsson/pathlatch/internal/audit"
 	"github.com/Mikael-Gustavsson/pathlatch/internal/config"
+	"github.com/Mikael-Gustavsson/pathlatch/internal/policy"
 )
 
 // flakyListener fails its first n Accept calls with EMFILE, as a listener
@@ -231,5 +233,279 @@ func TestFIDO2RequiresTouch(t *testing.T) {
 	if c, err := e.dial(ssh.PublicKeys(untouched)); err == nil {
 		c.Close()
 		t.Fatal("FIDO2 login without touch (user-presence flag 0) accepted")
+	}
+}
+
+// PL-06: a rule change also applies to files that are already open: the
+// next read or write on the handle is checked against the new rules.
+func TestRuleChangeAppliesToOpenHandles(t *testing.T) {
+	e := setup(t, 0, 0)
+	sc, _ := e.sftp(e.anna)
+	r, err := sc.Open(e.root + "/public/a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	w, err := sc.OpenFile(e.root+"/projects/plan.md", os.O_WRONLY)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	a, err := sc.OpenFile(e.root+"/logs/app.log", os.O_WRONLY|os.O_APPEND)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// New rules: public is gone, projects is only appendable, logs is gone.
+	rules, err := config.ParseRules("rules", []byte(strings.ReplaceAll(
+		"[anna]\nappend ROOT/projects/*.md\n", "ROOT", e.root)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.opts.Guard.SetPolicy(policy.New(rules))
+
+	if _, err := r.ReadAt(make([]byte, 4), 0); !isPermission(err) {
+		t.Errorf("read after the rule was removed: %v, want permission denied", err)
+	}
+	if _, err := w.WriteAt([]byte("X"), 0); !isPermission(err) {
+		t.Errorf("overwrite after write became append: %v, want permission denied", err)
+	}
+	if _, err := a.Write([]byte("more\n")); !isPermission(err) {
+		t.Errorf("append after the rule was removed: %v, want permission denied", err)
+	}
+	if !strings.Contains(e.log.String(), "rules changed") {
+		t.Errorf("refusal on an open handle not logged:\n%s", e.log)
+	}
+	if b, _ := os.ReadFile(e.root + "/projects/plan.md"); string(b) != "plan v1" {
+		t.Errorf("plan.md changed to %q", b)
+	}
+}
+
+// switchWriter fails every write while fail is set, as a full disk would.
+type switchWriter struct {
+	w    io.Writer
+	fail atomic.Bool
+}
+
+func (s *switchWriter) Write(p []byte) (int, error) {
+	if s.fail.Load() {
+		return 0, syscall.ENOSPC
+	}
+	return s.w.Write(p)
+}
+
+// restart replaces e's server with one built from o (HostKey, Keys and
+// Guard are taken from the old one).
+func (e *env) restart(o Options) {
+	e.t.Helper()
+	old := e.srv.opts
+	e.srv.Close()
+	o.HostKey, o.Keys, o.Guard = old.HostKey, old.Keys, old.Guard
+	e.srv = New(o)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.addr = l.Addr().String()
+	go e.srv.Serve(l)
+	e.t.Cleanup(func() { e.srv.Close() })
+}
+
+// PL-13: while the audit log cannot be written, no file is opened, listed
+// or shown; access resumes when the log works again.
+func TestNoAccessWithoutAuditLog(t *testing.T) {
+	e := setup(t, 0, 0)
+	sw := &switchWriter{w: e.log}
+	e.restart(Options{Log: audit.New(sw)})
+	sc, _ := e.sftp(e.anna)
+	open, err := sc.Open(e.root + "/public/a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+
+	sw.fail.Store(true)
+	if f, err := sc.Open(e.root + "/public/a.txt"); err == nil {
+		f.Close()
+		t.Error("file opened while the audit log fails")
+	}
+	if _, err := sc.OpenFile(e.root+"/projects/new.md", os.O_WRONLY|os.O_CREATE); err == nil {
+		t.Error("file created while the audit log fails")
+	}
+	if _, err := sc.ReadDir(e.root + "/public"); err == nil {
+		t.Error("directory listed while the audit log fails")
+	}
+	if _, err := sc.Stat(e.root + "/public/a.txt"); err == nil {
+		t.Error("file shown while the audit log fails")
+	}
+	// Files already open stay usable.
+	if _, err := open.ReadAt(make([]byte, 4), 0); err != nil {
+		t.Errorf("read on a file opened before the failure: %v", err)
+	}
+
+	sw.fail.Store(false)
+	f, err := sc.Open(e.root + "/public/a.txt")
+	if err != nil {
+		t.Fatalf("open after the log recovered: %v", err)
+	}
+	f.Close()
+}
+
+// PL-13: a client cannot flood the log with refusals: at most
+// MaxDeniedPerSecond denied events per session and second are written,
+// and the rest are counted in a summary line.
+func TestDeniedEventsRateLimited(t *testing.T) {
+	e := setup(t, 0, 0)
+	sc, c := e.sftp(e.anna)
+	const tries = 200
+	for i := 0; i < tries; i++ {
+		if f, err := sc.Open(e.root + "/secret/personal.csv"); err == nil {
+			f.Close()
+			t.Fatal("secret opened")
+		}
+	}
+	sc.Close()
+	c.Close()
+	waitLog := func(s string) {
+		for deadline := time.Now().Add(3 * time.Second); !strings.Contains(e.log.String(), s); {
+			if time.Now().After(deadline) {
+				t.Fatalf("log lacks %q:\n%s", s, e.log)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitLog(`"event":"logout"`)
+	log := e.log.String()
+	denied := strings.Count(log, `"result":"denied"`)
+	if denied >= tries {
+		t.Errorf("%d denied events written for %d refusals: not limited", denied, tries)
+	}
+	if !strings.Contains(log, "denied events not logged") {
+		t.Errorf("no summary of suppressed events:\n%s", log)
+	}
+}
+
+func TestMain(m *testing.M) {
+	// Most tests log in from 127.0.0.1 after failed attempts; only the
+	// back-off test wants the delay.
+	backoffBase = 0
+	os.Exit(m.Run())
+}
+
+// silentConns opens n TCP connections that never start the handshake.
+func silentConns(t *testing.T, addr string, n int) []net.Conn {
+	t.Helper()
+	var out []net.Conn
+	for i := 0; i < n; i++ {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		out = append(out, c)
+	}
+	time.Sleep(100 * time.Millisecond)
+	return out
+}
+
+// closedAtOnce reports whether the server closes a new connection without
+// sending its banner.
+func closedAtOnce(t *testing.T, addr string) bool {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		return true
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = c.Read(make([]byte, 64))
+	return err != nil
+}
+
+// PL-05: one address may hold at most MaxUnauthPerIP connections in the
+// handshake, however large MaxStartups is.
+func TestUnauthenticatedPerAddressLimited(t *testing.T) {
+	e := setup(t, 0, 0)
+	silent := silentConns(t, e.addr, MaxUnauthPerIP)
+	if !closedAtOnce(t, e.addr) {
+		t.Errorf("connection %d from one address got a banner, limit is %d", MaxUnauthPerIP+1, MaxUnauthPerIP)
+	}
+	silent[0].Close()
+	time.Sleep(100 * time.Millisecond)
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("login after a slot was freed: %v", err)
+	}
+	c.Close()
+}
+
+// PL-05: after failed handshakes an address must wait, twice as long
+// after each failure; a successful login clears the delay.
+func TestFailedHandshakesBackOff(t *testing.T) {
+	backoffBase = 300 * time.Millisecond
+	defer func() { backoffBase = 0 }()
+	e := setup(t, 0, 0)
+	stranger := newSigner(t)
+	if c, err := e.dial(ssh.PublicKeys(stranger)); err == nil {
+		c.Close()
+		t.Fatal("unknown key accepted")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		t.Error("login accepted during the back-off after a failure")
+	}
+	// The server logs after closing, so the client may see the close first.
+	for deadline := time.Now().Add(time.Second); !strings.Contains(e.log.String(), "back-off"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("back-off refusal not logged:\n%s", e.log)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(backoffBase)
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("login after the back-off: %v", err)
+	}
+	c.Close()
+	// The successful login reset the count: one failure waits the base
+	// time again, not four times it.
+	if c, err := e.dial(ssh.PublicKeys(stranger)); err == nil {
+		c.Close()
+	}
+	time.Sleep(backoffBase + 100*time.Millisecond)
+	c, err = e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("back-off not reset by a successful login: %v", err)
+	}
+	c.Close()
+}
+
+// PL-05: the total number of connections is bounded.
+func TestTotalConnectionsLimited(t *testing.T) {
+	maxConns = 3
+	defer func() { maxConns = MaxConns }()
+	e := setup(t, 0, 0)
+	var clients []*ssh.Client
+	for i := 0; i < 3; i++ {
+		c, err := e.dial(ssh.PublicKeys(e.anna))
+		if err != nil {
+			t.Fatalf("login %d: %v", i+1, err)
+		}
+		clients = append(clients, c)
+	}
+	if c, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		c.Close()
+		t.Error("connection over the total limit accepted")
+	}
+	clients[0].Close()
+	time.Sleep(100 * time.Millisecond)
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("login after a connection closed: %v", err)
+	}
+	c.Close()
+	for _, c := range clients[1:] {
+		c.Close()
 	}
 }
