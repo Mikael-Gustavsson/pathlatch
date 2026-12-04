@@ -30,7 +30,7 @@ jobs:
           mkdir -p dist
           for arch in amd64 arm64; do
             name="pathlatch-${TAG}-linux-${arch}"
-            mkdir -p "dist/${name}/docs"
+            mkdir -p "dist/${name}"
             CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
               -ldflags "-s -w -X github.com/Mikael-Gustavsson/pathlatch/internal/cli.Version=${TAG#v}" \
               -o "dist/${name}/pathlatch" ./cmd/pathlatch
