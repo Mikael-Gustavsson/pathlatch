@@ -52,7 +52,7 @@ const (
 	ForgetAfter = time.Hour
 )
 
-// Values that tests change.
+// Values that tests change. New copies them into the Server.
 var (
 	// backoffBase is the wait after the first failed handshake from an
 	// address; it doubles with each further failure up to MaxBackoff. 0
@@ -103,6 +103,9 @@ type Server struct {
 	addrs     map[string]*addrState
 	total     int
 	lastPrune time.Time
+	// Copies of backoffBase and maxConns, taken by New.
+	backoffBase time.Duration
+	maxConns    int
 }
 
 // New creates a server.
@@ -111,7 +114,8 @@ func New(o Options) *Server {
 		o.MaxStartups = DefaultMaxStartups
 	}
 	s := &Server{opts: o, conns: map[*ssh.ServerConn]string{}, done: make(chan struct{}),
-		startups: make(chan struct{}, o.MaxStartups), addrs: map[string]*addrState{}}
+		startups: make(chan struct{}, o.MaxStartups), addrs: map[string]*addrState{},
+		backoffBase: backoffBase, maxConns: maxConns}
 	s.keys.Store(o.Keys)
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion:     "SSH-2.0-pathlatch",
@@ -259,8 +263,8 @@ func (s *Server) admit(host string) string {
 	defer s.addrMu.Unlock()
 	now := time.Now()
 	s.pruneLocked(now)
-	if s.total >= maxConns {
-		return fmt.Sprintf("too many connections (limit %d)", maxConns)
+	if s.total >= s.maxConns {
+		return fmt.Sprintf("too many connections (limit %d)", s.maxConns)
 	}
 	a := s.addrs[host]
 	if a == nil {
@@ -299,10 +303,10 @@ func (s *Server) handshakeDone(host string, ok, stays bool) {
 		return
 	}
 	a.failures++
-	if backoffBase > 0 {
+	if s.backoffBase > 0 {
 		wait := MaxBackoff
 		if a.failures < 20 {
-			wait = min(backoffBase<<(a.failures-1), MaxBackoff)
+			wait = min(s.backoffBase<<(a.failures-1), MaxBackoff)
 		}
 		a.until = a.last.Add(wait)
 	}

@@ -400,7 +400,8 @@ func TestCaseInsensitiveFilesystemChecked(t *testing.T) {
 		}
 		return nil
 	}
-	defer func() { checkCaseSensitive = fsguard.CheckCaseSensitive }()
+	// Registered before startServe, so it runs after the server stops.
+	t.Cleanup(func() { checkCaseSensitive = fsguard.CheckCaseSensitive })
 	f.writeRules(t, "[anna]\nread DATA/projects/**\n")
 	geteuid = func() int { return 1000 }
 	defer func() { geteuid = os.Geteuid }()
@@ -475,7 +476,8 @@ func TestServeChecksPermissions(t *testing.T) {
 		}
 		return nil
 	}
-	defer func() { checkPermissions = func(config.Settings) error { return nil } }()
+	// Registered before startServe, so it runs after the server stops.
+	t.Cleanup(func() { checkPermissions = func(config.Settings) error { return nil } })
 	bad.Store(true)
 	geteuid = func() int { return 1000 }
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
