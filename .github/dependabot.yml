@@ -1,0 +1,12 @@
+# Keeps the SHA-pinned actions and the Go dependencies current. Each update
+# arrives as a pull request and runs through CI before it can be merged.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
