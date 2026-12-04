@@ -86,7 +86,10 @@ Files with more than one hard link are never served.
    deny    /srv/data/projects/internal-*.md
    ```
 
-   Anything no rule allows is denied, and `deny` always wins.
+   Anything no rule allows is denied, and `deny` always wins. Add a line
+   `require security-key` to the section of every identity that can reach
+   sensitive data, so that only FIDO2 keys (`sk-...`) can log in as it.
+   The README's "Running with sensitive data" lists the rest.
 
 Check the result before starting. Run the checks as the service account:
 it is the one that can read the configuration, and `check` then lists

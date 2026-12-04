@@ -18,10 +18,49 @@ that the rules do not allow, run commands, open tunnels, log in without an
 accepted key, bypass the FIDO2 touch requirement, keep a session or an open
 file after its key or rule was removed, act without an audit log entry, or
 make Pathlatch serve a case-insensitive filesystem or a file with several
-hard links.
+hard links, log in with a non-FIDO2 key where `require security-key`
+applies, or negotiate an algorithm that uses SHA-1, MD5, CBC, RC4 or 3DES.
 
 Out of scope: attacks that need root on the server; rules files that
 grant more than intended (use `pathlatch check` and `pathlatch explain`);
 and the case-insensitive filesystems the README lists as undetectable
 (ZFS with `casesensitivity=insensitive`, case-insensitive JFS, FUSE over a
 case-insensitive filesystem).
+
+## Known properties
+
+These are documented behaviour, not vulnerabilities:
+
+- **Configuration permissions are checked one level up.** At start and on
+  reload, Pathlatch refuses settings, keys and rules files (and the
+  directories that hold them) that the service account, its group or
+  others can write. It does not check the directories above those, nor the
+  directory of a symlink's target: if the service account can write a
+  parent directory, or a symlinked file's real directory, it could replace
+  the configuration. With the files in `/etc/pathlatch`, owned by root and
+  not symlinked, as the README installs them, there is no such directory.
+- **Metadata is shown without an audit entry.** Size and times of files the
+  identity may read are returned without a log entry; every refusal, open,
+  listing and change is logged.
+- **Files are opened before their type is checked**, non-blocking, so that
+  the check applies to the file actually opened. Opening a device file can
+  have side effects; the systemd unit hides `/dev` (`PrivateDevices=yes`),
+  and rules should never reach device files.
+- **Allowed requests are not rate-limited**, only refusals: an identity can
+  fill the log's disk with allowed requests, after which nobody gets access
+  until there is space. Monitor the disk.
+- **Keepalives keep a session open** by default (`idle_activity = traffic`);
+  `max_session` still ends it.
+
+## How releases are built
+
+Release archives are built by `.github/workflows/release.yml` from the
+tagged commit on GitHub's runners. The actions it uses are pinned by commit
+SHA; Go modules, including the one tool the job installs
+(`cyclonedx-gomod`, for the SBOM, pinned by version), are verified against
+`go.sum` and Go's checksum database, so a version cannot be changed after
+it was published. The build provenance attestation (`gh attestation
+verify`) shows that an archive came from that workflow and commit; it
+cannot show that the workflow's dependencies were themselves sound. If you
+need that assurance, build from a reviewed commit yourself
+(`CGO_ENABLED=0 go build -trimpath ./cmd/pathlatch`).
