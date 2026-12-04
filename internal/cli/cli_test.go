@@ -72,7 +72,18 @@ deny   DATA/projects/internal-*.md
 
 func (f *fixture) writeRules(t *testing.T, src string) {
 	t.Helper()
-	if err := os.WriteFile(f.rules, []byte(strings.ReplaceAll(src, "DATA", f.data)), 0o644); err != nil {
+	writeAtomic(t, f.rules, strings.ReplaceAll(src, "DATA", f.data))
+}
+
+// writeAtomic replaces a file the running server watches in one step, so
+// its poller never loads a truncated or half-written file.
+func writeAtomic(t *testing.T, path, content string) {
+	t.Helper()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -507,9 +518,7 @@ func TestKeyRemovalAppliesDespiteErrors(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	bob, _ := ssh.NewSignerFromKey(priv)
 	keys := "bob " + string(ssh.MarshalAuthorizedKey(bob.PublicKey())) + "carl not-a-key\n"
-	if err := os.WriteFile(f.keys, []byte(keys), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeAtomic(t, f.keys, keys)
 	waitFor(t, "failed reload", func() bool { return strings.Contains(s.out.String(), `"event":"reload","result":"error"`) })
 	waitFor(t, "key revocation", func() bool { return strings.Contains(s.out.String(), `"event":"keys-revoked"`) })
 	for name, signer := range map[string]ssh.Signer{"removed key": f.signer, "added key": bob} {
