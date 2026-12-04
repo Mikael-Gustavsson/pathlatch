@@ -167,13 +167,8 @@ func TestLoginRequiresKnownKey(t *testing.T) {
 	}
 	c.Close()
 	// The server logs after the handshake, so the client may finish first.
-	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(e.log.String(), `"event":"login"`) ||
-		!strings.Contains(e.log.String(), `"identity":"anna"`); {
-		if time.Now().After(deadline) {
-			t.Fatalf("login not logged:\n%s", e.log)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitLog(t, e, `"event":"login"`)
+	waitLog(t, e, `"identity":"anna"`)
 }
 
 func TestOnlySFTPIsAvailable(t *testing.T) {
@@ -408,8 +403,6 @@ func TestAuditLogFields(t *testing.T) {
 	io.ReadAll(f)
 	f.Close()
 	sc.Open(e.root + "/secret/personal.csv")
-	time.Sleep(100 * time.Millisecond)
-	log := e.log.String()
 	for _, want := range []string{
 		`"event":"open","session":`,
 		`"op":"read","path":"` + e.root + `/public/a.txt","result":"allowed","rule_line":3`,
@@ -417,9 +410,7 @@ func TestAuditLogFields(t *testing.T) {
 		`"path":"` + e.root + `/secret/personal.csv","result":"denied"`,
 		`"key":"SHA256:`, `"remote":"127.0.0.1:`,
 	} {
-		if !strings.Contains(log, want) {
-			t.Errorf("log lacks %s\n%s", want, log)
-		}
+		waitLog(t, e, want)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -91,8 +92,9 @@ func TestMaxStartups(t *testing.T) {
 		defer c.Close()
 		silent = append(silent, c)
 	}
-	time.Sleep(100 * time.Millisecond)
-	// A third is closed without a server banner.
+	// A third is closed without a server banner. The kernel hands
+	// connections to Accept in order, so the server sees both silent ones
+	// first.
 	c, err := net.Dial("tcp", e.addr)
 	if err != nil {
 		t.Fatal(err)
@@ -103,20 +105,10 @@ func TestMaxStartups(t *testing.T) {
 	}
 	c.Close()
 	// The server logs after closing, so the client may see the close first.
-	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(e.log.String(), "too many unauthenticated connections"); {
-		if time.Now().After(deadline) {
-			t.Fatalf("refusal not logged:\n%s", e.log)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	// Freeing a slot lets a real client in.
+	waitLog(t, e, "too many unauthenticated connections")
+	// Freeing a slot lets a real client in, once the server has seen it go.
 	silent[0].Close()
-	time.Sleep(100 * time.Millisecond)
-	cl, err := e.dial(ssh.PublicKeys(e.anna))
-	if err != nil {
-		t.Fatalf("login after a slot was freed: %v", err)
-	}
-	cl.Close()
+	dialEventually(t, e).Close()
 }
 
 // PL-05: one connection cannot open unlimited session channels.
@@ -367,15 +359,7 @@ func TestDeniedEventsRateLimited(t *testing.T) {
 	}
 	sc.Close()
 	c.Close()
-	waitLog := func(s string) {
-		for deadline := time.Now().Add(3 * time.Second); !strings.Contains(e.log.String(), s); {
-			if time.Now().After(deadline) {
-				t.Fatalf("log lacks %q:\n%s", s, e.log)
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
-	waitLog(`"event":"logout"`)
+	waitLog(t, e, `"event":"logout"`)
 	log := e.log.String()
 	denied := strings.Count(log, `"result":"denied"`)
 	if denied >= tries {
@@ -393,6 +377,62 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// The tests below never wait a fixed time for the server: what the server
+// does after a client has gone (freeing a slot, recording a failed
+// handshake, writing a log line) is polled for until it has happened.
+
+// eventually waits until cond holds, for at most five seconds.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitLog waits until the audit log contains s.
+func waitLog(t *testing.T, e *env, s string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !strings.Contains(e.log.String(), s); {
+		if time.Now().After(deadline) {
+			t.Fatalf("log lacks %q:\n%s", s, e.log)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// dialEventually logs in as anna, retrying while the server still refuses
+// the connection (a slot not yet freed, a back-off not yet over).
+func dialEventually(t *testing.T, e *env) *ssh.Client {
+	t.Helper()
+	var c *ssh.Client
+	eventually(t, "a successful login", func() bool {
+		var err error
+		c, err = e.dial(ssh.PublicKeys(e.anna))
+		return err == nil
+	})
+	return c
+}
+
+// backoffState returns the failed handshakes recorded for host and the
+// back-off they set. The back-off is measured from the address's last
+// connection, so read it before the next one.
+func (e *env) backoffState(host string) (failures int, wait time.Duration) {
+	s := e.srv
+	s.addrMu.Lock()
+	defer s.addrMu.Unlock()
+	a := s.addrs[host]
+	if a == nil {
+		return 0, 0
+	}
+	if !a.until.IsZero() {
+		wait = a.until.Sub(a.last)
+	}
+	return a.failures, wait
+}
+
 // silentConns opens n TCP connections that never start the handshake.
 func silentConns(t *testing.T, addr string, n int) []net.Conn {
 	t.Helper()
@@ -405,7 +445,8 @@ func silentConns(t *testing.T, addr string, n int) []net.Conn {
 		t.Cleanup(func() { c.Close() })
 		out = append(out, c)
 	}
-	time.Sleep(100 * time.Millisecond)
+	// No wait needed: the kernel hands connections to Accept in order, so
+	// the server sees these before any later connection.
 	return out
 }
 
@@ -432,53 +473,61 @@ func TestUnauthenticatedPerAddressLimited(t *testing.T) {
 		t.Errorf("connection %d from one address got a banner, limit is %d", MaxUnauthPerIP+1, MaxUnauthPerIP)
 	}
 	silent[0].Close()
-	time.Sleep(100 * time.Millisecond)
-	c, err := e.dial(ssh.PublicKeys(e.anna))
-	if err != nil {
-		t.Fatalf("login after a slot was freed: %v", err)
-	}
-	c.Close()
+	dialEventually(t, e).Close()
 }
 
 // PL-05: after failed handshakes an address must wait, twice as long
 // after each failure; a successful login clears the delay.
 func TestFailedHandshakesBackOff(t *testing.T) {
-	backoffBase = 300 * time.Millisecond
+	// Long enough that the login right after the failure always falls
+	// inside the back-off, however slow the machine.
+	backoffBase = 2 * time.Second
 	defer func() { backoffBase = 0 }()
+	const host = "127.0.0.1"
 	e := setup(t, 0, 0)
 	stranger := newSigner(t)
+	failures := func(n int) {
+		t.Helper()
+		// The server records the failure when the client has gone, which
+		// may be after the client's dial has returned.
+		eventually(t, fmt.Sprintf("%d recorded failures", n), func() bool { f, _ := e.backoffState(host); return f == n })
+	}
 	if c, err := e.dial(ssh.PublicKeys(stranger)); err == nil {
 		c.Close()
 		t.Fatal("unknown key accepted")
 	}
-	time.Sleep(50 * time.Millisecond)
-	if _, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+	failures(1)
+	if _, wait := e.backoffState(host); wait != backoffBase {
+		t.Errorf("back-off after one failure = %s, want %s", wait, backoffBase)
+	}
+	if c, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		c.Close()
 		t.Error("login accepted during the back-off after a failure")
 	}
-	// The server logs after closing, so the client may see the close first.
-	for deadline := time.Now().Add(time.Second); !strings.Contains(e.log.String(), "back-off"); {
-		if time.Now().After(deadline) {
-			t.Fatalf("back-off refusal not logged:\n%s", e.log)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(backoffBase)
-	c, err := e.dial(ssh.PublicKeys(e.anna))
-	if err != nil {
-		t.Fatalf("login after the back-off: %v", err)
-	}
-	c.Close()
-	// The successful login reset the count: one failure waits the base
-	// time again, not four times it.
+	waitLog(t, e, "back-off")
+	// Once the back-off is over, the key gets in, and the success clears
+	// the count.
+	dialEventually(t, e).Close()
+	failures(0)
+	// So one more failure waits the base time again, not twice it.
 	if c, err := e.dial(ssh.PublicKeys(stranger)); err == nil {
 		c.Close()
 	}
-	time.Sleep(backoffBase + 100*time.Millisecond)
-	c, err = e.dial(ssh.PublicKeys(e.anna))
-	if err != nil {
-		t.Fatalf("back-off not reset by a successful login: %v", err)
+	failures(1)
+	if _, wait := e.backoffState(host); wait != backoffBase {
+		t.Errorf("back-off after a success and one failure = %s, want %s", wait, backoffBase)
 	}
-	c.Close()
+	// A second failure in a row doubles it.
+	e.srv.addrMu.Lock()
+	e.srv.addrs[host].until = time.Time{} // skip the wait; the count stays
+	e.srv.addrMu.Unlock()
+	if c, err := e.dial(ssh.PublicKeys(stranger)); err == nil {
+		c.Close()
+	}
+	failures(2)
+	if _, wait := e.backoffState(host); wait != 2*backoffBase {
+		t.Errorf("back-off after two failures = %s, want %s", wait, 2*backoffBase)
+	}
 }
 
 // PL-05: the total number of connections is bounded.
@@ -499,12 +548,7 @@ func TestTotalConnectionsLimited(t *testing.T) {
 		t.Error("connection over the total limit accepted")
 	}
 	clients[0].Close()
-	time.Sleep(100 * time.Millisecond)
-	c, err := e.dial(ssh.PublicKeys(e.anna))
-	if err != nil {
-		t.Fatalf("login after a connection closed: %v", err)
-	}
-	c.Close()
+	dialEventually(t, e).Close()
 	for _, c := range clients[1:] {
 		c.Close()
 	}

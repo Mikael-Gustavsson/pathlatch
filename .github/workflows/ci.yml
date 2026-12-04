@@ -27,10 +27,15 @@ jobs:
         run: go vet ./...
       - name: test (race detector)
         run: go test -race -count=1 ./...
+      # Bounded by a number of inputs (about 30 s and 15 s on a runner), not
+      # by time: when a -fuzztime duration runs out while a worker is busy,
+      # Go can report the expiry itself as a failure ("context deadline
+      # exceeded") without any failing input.
       - name: fuzz glob matching (short)
+        timeout-minutes: 10
         run: |
-          go test ./internal/glob -run '^$' -fuzz FuzzMatchNoPanicNoDotDot -fuzztime 30s
-          go test ./internal/glob -run '^$' -fuzz FuzzLiteralMatchesOnlyItself -fuzztime 15s
+          go test ./internal/glob -run '^$' -fuzz FuzzMatchNoPanicNoDotDot -fuzztime 3000000x
+          go test ./internal/glob -run '^$' -fuzz FuzzLiteralMatchesOnlyItself -fuzztime 1500000x
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: build static binaries
