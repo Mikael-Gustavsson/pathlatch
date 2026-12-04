@@ -78,6 +78,17 @@ func Build(s Settings, keysData, rulesData []byte) (*Config, error) {
 	return c, nil
 }
 
+// LoadValidKeys reads the keys file at path and returns the keys on its
+// lines without errors (see ValidKeys). A file that cannot be read gives no
+// keys at all.
+func LoadValidKeys(path string) *Keys {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		data = nil
+	}
+	return ValidKeys(path, data)
+}
+
 // LoadOrCreateHostKey loads the server's private host key, creating a new
 // ed25519 key with mode 0600 if the file does not exist. An existing key
 // file that group or others can read is rejected.

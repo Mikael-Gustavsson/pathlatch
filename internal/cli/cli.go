@@ -330,6 +330,7 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 	fmt.Fprintf(stderr, "pathlatch %s listening on %s, host key %s\n", Version, l.Addr(), fp)
 	log.Log(audit.Event{Event: "start", Result: audit.OK, Reason: fmt.Sprintf("listening on %s, host key %s", l.Addr(), fp)})
 
+	keys := c.Keys
 	reload := func(why string) {
 		nc, err := config.Load(s)
 		var np *policy.Engine
@@ -349,10 +350,21 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 			log.Log(audit.Event{Event: "reload", Result: audit.Failed, Reason: why + "; previous configuration kept", Error: strings.Join(msgs, "; ")})
 			printErr(stderr, err)
 			fmt.Fprintln(stderr, "reload failed; previous configuration kept")
+			// Taking a key away must not wait for the rest of the file to
+			// be fixed: revoke every key its valid lines no longer list.
+			kept := keys.Intersect(config.LoadValidKeys(s.KeysFile))
+			if n := len(keys.List) - len(kept.List); n > 0 {
+				keys = kept
+				srv.SetKeys(keys)
+				log.Log(audit.Event{Event: "keys-revoked", Result: audit.OK,
+					Reason: fmt.Sprintf("%d keys no longer in the keys file revoked despite the errors; no keys added", n)})
+				fmt.Fprintf(stderr, "%d removed keys revoked anyway\n", n)
+			}
 			return
 		}
 		guard.SetPolicy(np)
-		srv.SetKeys(nc.Keys)
+		keys = nc.Keys
+		srv.SetKeys(keys)
 		log.Log(audit.Event{Event: "reload", Result: audit.OK, Reason: why})
 	}
 

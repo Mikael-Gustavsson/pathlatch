@@ -417,3 +417,30 @@ func TestOwnFilesNeverReachable(t *testing.T) {
 		t.Errorf("explain keys file: code %d\n%s", code, out)
 	}
 }
+
+// PL-06: removing a key takes effect even when the edited keys file has
+// errors elsewhere; keys added in the same edit are not accepted.
+func TestKeyRemovalAppliesDespiteErrors(t *testing.T) {
+	f := newFixture(t)
+	s := startServe(t, f)
+	sc, c := s.dial()
+	sc.Close()
+	c.Close()
+
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	bob, _ := ssh.NewSignerFromKey(priv)
+	keys := "bob " + string(ssh.MarshalAuthorizedKey(bob.PublicKey())) + "carl not-a-key\n"
+	if err := os.WriteFile(filepath.Join(f.dir, "keys"), []byte(keys), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "failed reload", func() bool { return strings.Contains(s.out.String(), `"event":"reload","result":"error"`) })
+	waitFor(t, "key revocation", func() bool { return strings.Contains(s.out.String(), `"event":"keys-revoked"`) })
+	for name, signer := range map[string]ssh.Signer{"removed key": f.signer, "added key": bob} {
+		c, err := ssh.Dial("tcp", s.addr, &ssh.ClientConfig{User: "x", Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second})
+		if err == nil {
+			c.Close()
+			t.Errorf("%s accepted after a reload with errors", name)
+		}
+	}
+}

@@ -51,3 +51,33 @@ func TestProtectedPaths(t *testing.T) {
 		t.Error("empty path protected")
 	}
 }
+
+// PL-06: ValidKeys keeps the good lines of a broken keys file, and
+// Intersect keeps only keys still listed for the same identity.
+func TestValidKeysAndIntersect(t *testing.T) {
+	a, b, c := ed25519Line(t), ed25519Line(t), ed25519Line(t)
+	cur, err := ParseKeys("keys", []byte("anna "+a+"\nbob "+b+"\ncarl "+c+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// anna kept, bob's key moved to mallory, carl removed, a broken line
+	// and a new key for dave.
+	edited := []byte("anna " + a + "\nmallory " + b + "\nbroken line\ndave " + ed25519Line(t) + "\n")
+	if _, err := ParseKeys("keys", edited); err == nil {
+		t.Fatal("broken keys file accepted")
+	}
+	kept := cur.Intersect(ValidKeys("keys", edited))
+	var ids []string
+	for _, k := range kept.List {
+		ids = append(ids, k.Identity)
+	}
+	if !slices.Equal(ids, []string{"anna"}) {
+		t.Errorf("kept %v, want [anna]", ids)
+	}
+	if !kept.HasIdentity("anna") || kept.HasIdentity("bob") || kept.HasIdentity("dave") {
+		t.Error("identity set does not match the kept keys")
+	}
+	if got := LoadValidKeys(filepath.Join(t.TempDir(), "missing")); len(got.List) != 0 {
+		t.Errorf("missing keys file gave %d keys", len(got.List))
+	}
+}
