@@ -316,6 +316,9 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 		return 1
 	}
 	signer, created, err := config.LoadOrCreateHostKey(s.HostKeyFile)
+	if err == nil {
+		_, err = sshd.HostKey(signer)
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "error: host key:", err)
 		return 1

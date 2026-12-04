@@ -164,7 +164,29 @@ func algorithms() ssh.Algorithms {
 	}
 }
 
-// New creates a server.
+// HostKey restricts a host key to the signature algorithms algorithms()
+// offers, so that an RSA key never signs with "ssh-rsa" (SHA-1). It fails
+// for a key that has no algorithm left, or whose algorithms cannot be
+// restricted.
+func HostKey(signer ssh.Signer) (ssh.Signer, error) {
+	as, ok := signer.(ssh.AlgorithmSigner)
+	if !ok {
+		return nil, fmt.Errorf("host key type %s: cannot restrict its signature algorithms", signer.PublicKey().Type())
+	}
+	var keep []string
+	for _, a := range algorithms().HostKeys {
+		if _, err := ssh.NewSignerWithAlgorithms(as, []string{a}); err == nil {
+			keep = append(keep, a)
+		}
+	}
+	if len(keep) == 0 {
+		return nil, fmt.Errorf("host key type %s has only weak signature algorithms; use an ed25519 key", signer.PublicKey().Type())
+	}
+	return ssh.NewSignerWithAlgorithms(as, keep)
+}
+
+// New creates a server. A host key that HostKey refuses is not used, so
+// no client can connect; check it with HostKey first.
 func New(o Options) *Server {
 	if o.MaxStartups <= 0 {
 		o.MaxStartups = DefaultMaxStartups
@@ -188,7 +210,9 @@ func New(o Options) *Server {
 		// No PasswordCallback and no KeyboardInteractiveCallback: those
 		// methods are not offered at all.
 	}
-	s.cfg.AddHostKey(o.HostKey)
+	if hk, err := HostKey(o.HostKey); err == nil {
+		s.cfg.AddHostKey(hk)
+	}
 	return s
 }
 

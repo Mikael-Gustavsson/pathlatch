@@ -35,7 +35,7 @@ func LoadSettings(path string) (Settings, error) {
 	if path == "" {
 		return DefaultSettings(), nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return Settings{}, err
 	}
@@ -44,11 +44,11 @@ func LoadSettings(path string) (Settings, error) {
 
 // Load reads the keys and rules files named in s and cross-checks them.
 func Load(s Settings) (*Config, error) {
-	kdata, err := os.ReadFile(s.KeysFile)
+	kdata, err := readConfigFile(s.KeysFile)
 	if err != nil {
 		return nil, fmt.Errorf("keys file: %w", err)
 	}
-	rdata, err := os.ReadFile(s.RulesFile)
+	rdata, err := readConfigFile(s.RulesFile)
 	if err != nil {
 		return nil, fmt.Errorf("rules file: %w", err)
 	}
@@ -98,11 +98,34 @@ func Build(s Settings, keysData, rulesData []byte) (*Config, error) {
 	return c, nil
 }
 
+// readConfigFile reads a settings, keys or rules file. Like the host key
+// (see readHostKey), it is not read through a symlink: CheckPermissions
+// vouches for the file and the directories above it, and a symlink would
+// lead somewhere else.
+func readConfigFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%s is a symlink; name the real file in the settings", path)
+		}
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return io.ReadAll(f)
+}
+
 // LoadValidKeys reads the keys file at path and returns the keys on its
 // lines without errors (see ValidKeys). A file that cannot be read gives no
 // keys at all.
 func LoadValidKeys(path string) *Keys {
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		data = nil
 	}
@@ -223,15 +246,24 @@ func ProtectedDirs(s Settings) []string {
 	return out
 }
 
+// geteuid is the effective user Pathlatch runs as; tests replace it.
+var geteuid = os.Geteuid
+
 // CheckPermissions refuses a configuration that the service itself, or
 // its group or other users, could change: the settings, keys and rules
-// files and the directories holding them. Whoever can write them decides
-// who gets access, so they must belong to an administrator (normally root)
-// and be read-only for Pathlatch. Pathlatch checks with its effective
-// user and groups, as the kernel would on a write.
+// files and every directory above them up to "/", both as named and as
+// reached through symlinks. Whoever can write any of them decides who gets
+// access, so they must belong to an administrator (normally root) and be
+// read-only for Pathlatch. Pathlatch checks with its effective user and
+// groups, as the kernel would on a write, and refuses what it owns, since
+// an owner can change the mode. A directory with the sticky bit (such as
+// /tmp) that Pathlatch does not own is accepted: others can add entries
+// there but not replace the ones below it. The files themselves must not
+// be symlinks, as they are not read through one (see readConfigFile).
 func CheckPermissions(s Settings) error {
 	var errs []error
 	seen := map[string]bool{}
+	euid := geteuid()
 	check := func(p, what string) {
 		if seen[p] {
 			return
@@ -242,11 +274,24 @@ func CheckPermissions(s Settings) error {
 			errs = append(errs, fmt.Errorf("%s %s: %w", what, p, err))
 			return
 		}
+		sticky := fi.IsDir() && fi.Mode()&os.ModeSticky != 0
+		st, _ := fi.Sys().(*syscall.Stat_t)
 		switch {
+		case euid != 0 && st != nil && int(st.Uid) == euid:
+			errs = append(errs, fmt.Errorf("%s %s: owned by pathlatch, which can change its mode; make it owned by root", what, p))
+		case sticky:
 		case fi.Mode().Perm()&0o022 != 0:
 			errs = append(errs, fmt.Errorf("%s %s: group or others can write it (mode %v); run chmod go-w", what, p, fi.Mode().Perm()))
 		case unix.Faccessat(unix.AT_FDCWD, p, unix.W_OK, unix.AT_EACCESS) == nil:
 			errs = append(errs, fmt.Errorf("%s %s: pathlatch can write it; make it owned by root and read-only for pathlatch", what, p))
+		}
+	}
+	checkDirs := func(dir, what string) {
+		for d := dir; ; d = filepath.Dir(d) {
+			check(d, "directory above the "+what)
+			if d == "/" || d == "." {
+				return
+			}
 		}
 	}
 	for _, f := range []struct{ path, what string }{
@@ -255,8 +300,20 @@ func CheckPermissions(s Settings) error {
 		if f.path == "" {
 			continue
 		}
-		check(f.path, f.what)
-		check(filepath.Dir(f.path), "directory of the "+f.what)
+		p := f.path
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, fmt.Errorf("%s %s is a symlink; name the real file in the settings", f.what, p))
+			continue
+		}
+		check(p, f.what)
+		dir := filepath.Dir(p)
+		checkDirs(dir, f.what)
+		if real, err := filepath.EvalSymlinks(dir); err == nil && real != dir {
+			checkDirs(real, f.what)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -280,7 +337,7 @@ type Stamp struct {
 
 // FileStamp returns the current stamp of path.
 func FileStamp(path string) Stamp {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return Stamp{}
 	}

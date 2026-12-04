@@ -5,6 +5,7 @@ package sshd
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -820,4 +821,64 @@ func TestIdleActivity(t *testing.T) {
 			c2.Close()
 		})
 	}
+}
+
+// F-04 (review 2026-12-04_2): with an RSA host key the server must not
+// sign with "ssh-rsa" (SHA-1), only with rsa-sha2-256/512.
+func TestRSAHostKeyNoSHA1Signature(t *testing.T) {
+	e := setup(t, 0, 0)
+	rk, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, err := ssh.NewSignerFromKey(rk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.opts.HostKey = host
+	e.hostPub = host.PublicKey()
+	e.restart(Options{Log: audit.New(e.log)})
+	dial := func(algo string) error {
+		c, err := ssh.Dial("tcp", e.addr, &ssh.ClientConfig{
+			User: "x", Auth: []ssh.AuthMethod{ssh.PublicKeys(e.anna)},
+			HostKeyCallback: ssh.FixedHostKey(e.hostPub), HostKeyAlgorithms: []string{algo},
+			Timeout: 5 * time.Second,
+		})
+		if err == nil {
+			c.Close()
+		}
+		return err
+	}
+	if err := dial(ssh.KeyAlgoRSASHA256); err != nil {
+		t.Fatalf("rsa-sha2-256 refused: %v", err)
+	}
+	if err := dial(ssh.KeyAlgoRSA); err == nil {
+		t.Error("server signed with ssh-rsa (SHA-1)")
+	}
+}
+
+// F-04: an ed25519 host key keeps its algorithm, and a host key whose
+// signature algorithms cannot be restricted is refused.
+func TestHostKeyTypes(t *testing.T) {
+	hk, err := HostKey(newSigner(t))
+	if err != nil {
+		t.Fatalf("ed25519: %v", err)
+	}
+	if got := hk.(ssh.MultiAlgorithmSigner).Algorithms(); !slices.Equal(got, []string{ssh.KeyAlgoED25519}) {
+		t.Errorf("ed25519 algorithms = %v", got)
+	}
+	// A signer whose algorithms cannot be restricted is refused rather
+	// than used with whatever it picks.
+	ds := plainSigner{newSigner(t)}
+	if _, err := HostKey(ds); err == nil {
+		t.Error("unrestrictable host key accepted")
+	}
+}
+
+// plainSigner hides the AlgorithmSigner methods of a signer.
+type plainSigner struct{ s ssh.Signer }
+
+func (p plainSigner) PublicKey() ssh.PublicKey { return p.s.PublicKey() }
+func (p plainSigner) Sign(r io.Reader, data []byte) (*ssh.Signature, error) {
+	return p.s.Sign(r, data)
 }
