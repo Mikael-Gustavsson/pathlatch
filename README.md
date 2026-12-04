@@ -284,7 +284,7 @@ valid key, trying to:
 | --- | --- |
 | Log in without an accepted key | Public-key authentication only; password and keyboard-interactive are not offered |
 | Log in with a key file alone where that is not enough | `require security-key` limits an identity to FIDO2 keys, at login and for sessions already open when it is added |
-| Use weak SSH algorithms | Algorithms the SSH library lists as insecure, and any using SHA-1, MD5, CBC, RC4 or 3DES, are never negotiated; everything else the library implements is, so stronger algorithms come with library updates |
+| Use weak SSH algorithms | Algorithms the SSH library lists as insecure, and any using SHA-1, MD5, CBC, RC4 or 3DES, are never negotiated, also not for signing with the host key (an RSA host key signs with rsa-sha2-256/512 only); everything else the library implements is, so stronger algorithms come with library updates |
 | Use a FIDO2 key without touching it | `golang.org/x/crypto` ≥ 0.52.0 enforces the user-presence flag (CVE-2026-39831); Pathlatch never sets `no-touch-required`, and refuses to start if built with an older library |
 | Get a shell, run commands, open tunnels | Only the `sftp` subsystem is served; everything else is refused and logged |
 | Escape with `..` or symlinks | Rules are matched against the fully resolved path |
@@ -337,7 +337,7 @@ Every guarantee above is tested. Run `go test -race ./...`.
 | Create/overwrite only where `write` is granted; rename, delete, mkdir, symlink, link, chmod, chown refused | `TestOpenWrite`, `internal/sshd` `TestWrite` |
 | Public-key login only | `TestLoginRequiresKnownKey` |
 | `require security-key` limits an identity to FIDO2 keys | `TestSecurityKeyRequired`; `internal/config` `TestRequireSecurityKey`, `TestRequireSecurityKeyWarnings` |
-| Weak SSH algorithms are never negotiated; new library algorithms are | `TestWeakAlgorithmsRefused`, `TestAlgorithmsFollowLibrary` |
+| Weak SSH algorithms are never negotiated; new library algorithms are | `TestWeakAlgorithmsRefused`, `TestAlgorithmsFollowLibrary`, `TestRSAHostKeyNoSHA1Signature`, `TestHostKeyTypes` |
 | FIDO2 keys need touch; the binary has a fixed SSH library | `internal/sshd` `TestFIDO2RequiresTouch`, `TestBuiltBinaryHasSafeCrypto`; `internal/cli` `TestServeChecksDependencies` |
 | Connection and session limits, per address and in all; back-off after failed handshakes; `accept` errors do not stop the service | `TestMaxStartups`, `TestUnauthenticatedPerAddressLimited`, `TestFailedHandshakesBackOff`, `TestTotalConnectionsLimited`, `TestConnectionsPerIdentityLimited`, `TestSessionChannelsLimited`, `TestAcceptErrorDoesNotStopServer` |
 | Pathlatch's own files and directories are never served | `internal/policy` `TestProtectedPathsAlwaysDenied`, `TestProtectedDirsAlwaysDenied`; `internal/cli` `TestOwnFilesNeverReachable` |
