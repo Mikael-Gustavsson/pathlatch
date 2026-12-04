@@ -1,5 +1,7 @@
 # Pathlatch
 
+[![ci](https://github.com/Mikael-Gustavsson/pathlatch/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Mikael-Gustavsson/pathlatch/actions/workflows/ci.yml?query=branch%3Amain)
+
 Pathlatch gives remote access to selected files on a server that also holds
 files that must never leave it. It is a single executable with its own SSH
 server that offers nothing but SFTP, and every file operation is checked
@@ -67,7 +69,8 @@ source.
 it against `SHA256SUMS` and its build provenance (`gh attestation verify`),
 and follow the `GETTING_STARTED.md` inside it (also
 in [`docs/GETTING_STARTED.md`](docs/GETTING_STARTED.md)). The archive holds
-the static binary, the example configuration and the systemd unit.
+the static binary, the example configuration, the systemd unit, this
+README, `SECURITY.md` and the licence.
 
 **From source:**
 
@@ -121,7 +124,7 @@ explained are in [`examples/`](examples).
 | File | Purpose |
 | --- | --- |
 | `pathlatch.conf` | Optional settings: listen address (default `127.0.0.1:2222`), paths of the other files, idle timeout (15m) and what counts as activity for it, maximum session length (8h), extra log file |
-| `keys` | Who may log in: `identity  public-key` per line |
+| `keys` | Who may log in: `identity  public-key` per line. Key types: ed25519, ECDSA P-256, FIDO2 (`sk-`) and RSA of 3072 bits or more; `authorized_keys` options are refused |
 | `rules` | What each identity may do: `[identity]` sections with `permission  path` lines |
 
 **Permissions:** `read` (open, list), `append` (read, and add at the end of
@@ -167,7 +170,7 @@ Use it for every identity that can reach sensitive data.
 checks above, the previous configuration stays in force and the error is
 logged, with one exception: keys removed from the keys file are revoked at
 once even if the file has errors elsewhere (keys it adds wait until it is
-fixed). Removing a key ends that key's open sessions, also a login in
+fixed). Changes to `pathlatch.conf` itself take effect at the next restart. Removing a key ends that key's open sessions, also a login in
 progress; adding `require security-key` ends the identity's sessions with
 other keys; a rule change applies to open files from their next read or
 write.
@@ -177,14 +180,15 @@ write.
 | Command | Does |
 | --- | --- |
 | `pathlatch serve` | Runs the service |
-| `pathlatch validate` | Checks the configuration; lists errors with line numbers and warns about rules that point at nothing, rules with a wildcard in a directory part (which make directory names visible), and keys that `require security-key` makes unusable |
+| `pathlatch validate` | Checks the configuration; lists errors with line numbers and warns about rules that point at nothing, rules with a wildcard in a directory part (which make directory names visible), sections without keys and keys without a section, and keys that `require security-key` makes unusable |
 | `pathlatch check IDENTITY` | Lists every existing file the identity can reach, with permission and rule line |
 | `pathlatch explain IDENTITY PATH` | Shows how the rules apply to one path, following symlinks |
 | `pathlatch fingerprint` | Prints the host key fingerprint to give to users |
 | `pathlatch version` | Prints the version |
 
-All take `-config FILE` (default `/etc/pathlatch/pathlatch.conf`, or
-built-in defaults if that file does not exist).
+All but `version` take `-config FILE` (default
+`/etc/pathlatch/pathlatch.conf`, or built-in defaults if that file does
+not exist).
 
 `check` and `explain` look at the filesystem as the user who runs them.
 Run them as the service account (`sudo -u pathlatch pathlatch check ...`)
@@ -286,7 +290,7 @@ valid key, trying to:
 
 | Threat | Mitigation |
 | --- | --- |
-| Log in without an accepted key | Public-key authentication only; password and keyboard-interactive are not offered |
+| Log in without an accepted key | Public-key authentication only, at most 6 attempts per connection; password and keyboard-interactive are not offered |
 | Log in with a key file alone where that is not enough | `require security-key` limits an identity to FIDO2 keys, at login and for sessions already open when it is added |
 | Use weak SSH algorithms | Algorithms the SSH library lists as insecure, and any using SHA-1, MD5, CBC, RC4 or 3DES, are never negotiated, also not for signing with the host key (an RSA host key signs with rsa-sha2-256/512 only); everything else the library implements is, so stronger algorithms come with library updates |
 | Use a FIDO2 key without touching it | `golang.org/x/crypto` ≥ 0.52.0 enforces the user-presence flag (CVE-2026-39831); Pathlatch never sets `no-touch-required`, and refuses to start if built with an older library |
@@ -299,7 +303,7 @@ valid key, trying to:
 | Overwrite an append-only file | Append-only files are opened with `O_APPEND`, so the kernel puts every write at the end, even with several writers at once; writes must start at the end of the file; truncation is refused |
 | Read the host key, or edit the keys or rules files, through a broad rule | Pathlatch's own files, and everything in the configuration and host key directories, are denied ahead of every rule |
 | Change the rules after taking over the service process | The service refuses to start (and keeps the old configuration on reload) if it can write or owns its settings, keys or rules files or any directory above them, also behind symlinked directories; the files are never read through a symlink; it refuses to run with capabilities; the unit makes the filesystem read-only except where `ReadWritePaths=` allows |
-| Exhaust the service with connections | At most 256 connections in all, 16 per identity, 64 in the handshake at once and 2 in the handshake per address (more are closed at once); after a failed handshake an address waits 1 s, doubling up to 5 minutes; at most 10 sessions per connection; a failed `accept` (for example out of file descriptors) is retried instead of stopping the service |
+| Exhaust the service with connections | At most 256 connections in all, 16 per identity, 64 in the handshake at once and 2 in the handshake per address (more are closed at once); a handshake must finish within 30 s; after a failed handshake an address waits 1 s, doubling up to 5 minutes; at most 10 sessions per connection; a failed `accept` (for example out of file descriptors) is retried instead of stopping the service |
 | Exhaust the CPU with long paths or many `**` | Paths longer than 4,096 bytes are refused; matching takes time proportional to path length times pattern length |
 | Rename, delete, chmod, chown, mkdir, link | Refused in this version |
 | Exploit a broken rules file | Fail closed: errors stop startup, or keep the previous rules on reload |
@@ -331,7 +335,7 @@ Every guarantee above is tested. Run `go test -race ./...`.
 | Guarantee | Tests |
 | --- | --- |
 | Default deny, deny wins, strongest grant applies, rules per identity | `internal/policy/policy_test.go` `TestCheck` |
-| A `deny` on a directory covers everything in it, also without `/**` | `internal/policy/policy_test.go` `TestDenyDirectoryCoversContents`, `internal/fsguard/security_test.go` `TestDenyDirectoryWithoutStarStar` |
+| A `deny` on a directory covers everything in it, also without `/**` | `internal/policy/policy_test.go` `TestDenyDirectoryCoversContents`, `internal/fsguard/security_test.go` `TestDenyDirectoryWithoutStarStar`; `internal/glob` `TestCovers` |
 | `..` and symlink escapes are refused | `internal/fsguard/fsguard_test.go` `TestOpenRead`; `internal/sshd/sshd_test.go` `TestReadAndList` |
 | Symlink swap after the check cannot redirect the open; no start without `openat2` | `TestSymlinkSwapAfterCheck`, `TestOpenNoFollowRejectsSymlinkComponents`, `TestNoOpenat2Refused`; `internal/cli` `TestServeChecksKernel` |
 | Case-insensitive filesystems are refused | `TestCaseInsensitiveFilesystemsRefused`, `TestCaseInsensitiveWriteAndLinkTarget`; `internal/cli` `TestCaseInsensitiveFilesystemChecked` |
@@ -356,8 +360,8 @@ Every guarantee above is tested. Run `go test -race ./...`.
 | `validate` warns about wildcard directories; `check` and `explain` warn when run as root | `internal/cli` `TestValidateWarnsWildcardDirectories`, `TestCheckWarnsAsRoot`; `internal/glob` `TestWildcardDir` |
 | Invalid configuration: line-numbered errors, no start, old rules kept on reload | `internal/config/config_test.go`; `internal/cli/cli_test.go` `TestValidate`, `TestServeRefusesInvalidConfig`, `TestServeAndReload` |
 | Refuses to run as root | `TestServeRefusesRoot` |
-| Clients get no paths or rule details in errors | `internal/sftpfront` `TestClientErrorHidesDetails`, `TestReadAndList` |
-| Audit log has identity, key, address, path, rule line, bytes; never contents; failed logins name the key and user; long fields are cut | `internal/audit`, `TestAuditLogFields`, `TestReadAndList`, `TestFailedLoginLogsKeyAndUser`, `TestLongFieldsTruncated` |
+| Clients get no paths or rule details in errors | `internal/sftpfront` `TestClientErrorHidesDetails`; `internal/sshd` `TestReadAndList` |
+| Audit log has identity, key, address, path, rule line, bytes; never contents; failed logins name the key and user; long fields are cut | `internal/audit`, `TestAuditLogFields`, `TestReadAndList`, `TestFailedLoginLogsKeyAndUser`, `TestLongFieldsTruncated`; `internal/sftpfront` `TestFailedWriteLogsItsOperation` |
 | Only `fsguard` touches served files (only `fsguard` and `config` touch the filesystem at all) | `internal/archtest` `TestOnlyFsguardTouchesTheFilesystem` |
 | Pattern matching never matches unclean paths; literals match only themselves | `internal/glob` fuzz tests |
 
@@ -400,18 +404,35 @@ the race detector, short fuzzing, govulncheck and a static build for amd64
 and arm64 on every push and pull request, and every Monday so that newly
 published vulnerabilities in dependencies are noticed.
 
+**Test results:** each CI run's summary page (Actions → the run →
+Summary) shows the tests per package (passed, failed, skipped), the
+statement coverage per package by all tests, failed and skipped tests by
+name, and the slowest tests. The run's `test-results` artifact holds the
+raw `go test -json` stream, the coverage profile and an HTML coverage
+report (`coverage.html`), kept for 30 days. The same summary can be
+produced locally:
+
+```sh
+go test -json -coverpkg=./... -coverprofile=coverage.out ./... > test-results.json
+bash .github/test-summary.sh test-results.json coverage.out
+go tool cover -html=coverage.out
+```
+
 Tests that need what an unprivileged test cannot set up (a vfat or 9p
 mount, a kernel without `openat2`, capabilities, a full disk) replace the
 system call behind a small hook; the end-to-end behaviour was also checked
 manually under systemd.
 
 **Releasing:** push a tag such as `v0.1.0`. The release workflow
-(`.github/workflows/release.yml`) runs the same checks, builds
-`pathlatch-<tag>-linux-{amd64,arm64}.tar.gz` with the version stamped in,
+(`.github/workflows/release.yml`) first runs the CI workflow on the tagged
+commit, then builds `pathlatch-<tag>-linux-{amd64,arm64}.tar.gz` (binary
+with the version stamped in, README, `SECURITY.md`, LICENSE, `examples/`,
+`deploy/` and the getting-started guide with the version filled in),
 writes a CycloneDX SBOM per archive and `SHA256SUMS`, attests the build
 provenance of archives and binaries (verify with `gh attestation verify`),
-and publishes a GitHub release with the getting-started guide as release
-notes.
+and publishes a GitHub release, marked as a pre-release, whose notes are
+a short description, the list of assets and the getting-started guide.
+Notes on upgrading and changes are added to the release by hand.
 
 The module path is `github.com/Mikael-Gustavsson/pathlatch`.
 

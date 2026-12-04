@@ -25,8 +25,29 @@ jobs:
         run: test -z "$(gofmt -l .)"
       - name: vet
         run: go vet ./...
+      # The JSON event stream feeds the job summary; the log shows the
+      # usual verbose test output. Coverage is measured across packages
+      # (-coverpkg), since the end-to-end tests in sshd exercise the rest.
       - name: test (race detector)
-        run: go test -race -count=1 ./...
+        run: |
+          set -o pipefail
+          go test -race -count=1 -json -coverpkg=./... -coverprofile=coverage.out ./...             | tee test-results.json | jq -rj 'select(.Action == "output") | .Output'
+      - name: test summary
+        if: ${{ !cancelled() && hashFiles('test-results.json') != '' }}
+        run: |
+          bash .github/test-summary.sh test-results.json coverage.out >> "$GITHUB_STEP_SUMMARY"
+          if [ -s coverage.out ]; then go tool cover -html=coverage.out -o coverage.html; fi
+      - name: upload test results and coverage
+        if: ${{ !cancelled() && hashFiles('test-results.json') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-results
+          path: |
+            test-results.json
+            coverage.out
+            coverage.html
+          if-no-files-found: ignore
+          retention-days: 30
       # Bounded by a number of inputs (about 30 s and 15 s on a runner), not
       # by time: when a -fuzztime duration runs out while a worker is busy,
       # Go can report the expiry itself as a failure ("context deadline
