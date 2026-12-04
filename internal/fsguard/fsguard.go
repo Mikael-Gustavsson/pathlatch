@@ -189,6 +189,9 @@ func (g *Guard) denyOrMissing(id, clean, op string, resolveErr error) error {
 		if real, ok := resolveMissing(clean); ok {
 			pol := g.Policy()
 			if pol.Check(id, real, policy.OpRead).Allowed || pol.DirVisible(id, real) {
+				if err := checkCase(real, false, op); err != nil {
+					return err
+				}
 				return fs.ErrNotExist
 			}
 		}
@@ -237,6 +240,9 @@ func (g *Guard) OpenRead(id, p string) (*os.File, Resolved, error) {
 	res := Resolved{Real: real, Decision: d}
 	if !d.Allowed {
 		return nil, res, &DeniedError{Path: real, Op: "read", Decision: d}
+	}
+	if err := checkCase(real, false, "read"); err != nil {
+		return nil, res, err
 	}
 	f, err := openNoFollow(real, unix.O_RDONLY, 0)
 	if err != nil {
@@ -296,6 +302,9 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	res := Resolved{Real: real, Decision: d}
 	if !d.Allowed {
 		return nil, res, &DeniedError{Path: real, Op: need.String(), Decision: d}
+	}
+	if err := checkCase(real, false, need.String()); err != nil {
+		return nil, res, err
 	}
 	if exists && wf.Excl {
 		return nil, res, fs.ErrExist
@@ -411,6 +420,9 @@ func (g *Guard) Stat(id, p string) (fs.FileInfo, Resolved, error) {
 	if err != nil {
 		return nil, Resolved{Real: clean}, g.denyOrMissing(id, clean, "stat", err)
 	}
+	if err := checkCase(real, false, "stat"); err != nil {
+		return nil, Resolved{Real: real}, err
+	}
 	fi, err := statNoFollow(real)
 	if err != nil {
 		return nil, Resolved{Real: real}, err
@@ -462,6 +474,9 @@ func (g *Guard) List(id, p string) ([]fs.FileInfo, Resolved, error) {
 	if err != nil {
 		return nil, Resolved{Real: real}, err
 	}
+	if err := checkCase(real, fi.IsDir(), "list"); err != nil {
+		return nil, Resolved{Real: real}, err
+	}
 	if !fi.IsDir() {
 		res, err := g.checkVisible(id, real, fi)
 		if err != nil {
@@ -488,7 +503,7 @@ func (g *Guard) List(id, p string) ([]fs.FileInfo, Resolved, error) {
 		target := child
 		if e.Type()&fs.ModeSymlink != 0 {
 			t, err := resolve(child)
-			if err != nil {
+			if err != nil || checkCase(t, false, "list") != nil {
 				continue
 			}
 			target = t
@@ -541,6 +556,9 @@ func (g *Guard) openForMeta(id, p, op string) (*os.File, Resolved, error) {
 	if !d.Allowed {
 		return nil, res, &DeniedError{Path: real, Op: op, Decision: d}
 	}
+	if err := checkCase(real, false, op); err != nil {
+		return nil, res, err
+	}
 	f, err := openNoFollow(real, unix.O_WRONLY, 0)
 	if err != nil {
 		return nil, res, err
@@ -572,7 +590,7 @@ func (g *Guard) Walk(id string, fn func(Access)) error {
 		}
 		seen[p] = true
 		fi, err := statNoFollow(real)
-		if err != nil || !fi.Mode().IsRegular() || links(fi) > 1 {
+		if err != nil || !fi.Mode().IsRegular() || links(fi) > 1 || checkCase(real, false, "check") != nil {
 			return
 		}
 		d := pol.Check(id, real, policy.OpRead)

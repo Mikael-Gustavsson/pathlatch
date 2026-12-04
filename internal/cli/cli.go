@@ -41,6 +41,9 @@ var (
 	// module information. sshd's tests check a real build instead.
 	checkDependencies = sshd.CheckDependencies
 	checkKernel       = fsguard.CheckKernel
+	// checkCaseSensitive is replaced in tests, which cannot mount a
+	// case-insensitive filesystem.
+	checkCaseSensitive = fsguard.CheckCaseSensitive
 )
 
 const usage = `Pathlatch serves selected files over SFTP according to a rules file.
@@ -307,7 +310,13 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 		outs = append(outs, lf)
 	}
 	log := audit.New(outs...)
-	guard := fsguard.New(newPolicy(c))
+	pol := newPolicy(c)
+	if err := checkCaseSensitive(pol); err != nil {
+		printErr(stderr, err)
+		fmt.Fprintln(stderr, "not starting: rules must not reach a case-insensitive filesystem")
+		return 1
+	}
+	guard := fsguard.New(pol)
 	srv := sshd.New(sshd.Options{
 		HostKey: signer, Keys: c.Keys, Guard: guard, Log: log,
 		IdleTimeout: s.IdleTimeout, MaxSession: s.MaxSession,
@@ -323,6 +332,11 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 
 	reload := func(why string) {
 		nc, err := config.Load(s)
+		var np *policy.Engine
+		if err == nil {
+			np = newPolicy(nc)
+			err = checkCaseSensitive(np)
+		}
 		if err != nil {
 			var msgs []string
 			if j, ok := err.(interface{ Unwrap() []error }); ok {
@@ -337,7 +351,7 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 			fmt.Fprintln(stderr, "reload failed; previous configuration kept")
 			return
 		}
-		guard.SetPolicy(newPolicy(nc))
+		guard.SetPolicy(np)
 		srv.SetKeys(nc.Keys)
 		log.Log(audit.Event{Event: "reload", Result: audit.OK, Reason: why})
 	}

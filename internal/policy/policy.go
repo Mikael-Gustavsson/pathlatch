@@ -186,6 +186,26 @@ func (e *Engine) Roots(identity string) []string {
 	return out
 }
 
+// AllRoots returns the static prefixes of every identity's grant rules,
+// as Roots does for one.
+func (e *Engine) AllRoots() []string {
+	if e == nil || e.rules == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for id := range e.rules.ByIdentity {
+		for _, r := range e.Roots(id) {
+			if !seen[r] {
+				seen[r] = true
+				out = append(out, r)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // StartDir returns the directory an SFTP session starts in: the deepest
 // directory shared by all of identity's grant rules, or "/".
 func (e *Engine) StartDir(identity string) string {

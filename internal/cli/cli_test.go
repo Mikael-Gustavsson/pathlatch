@@ -19,6 +19,7 @@ import (
 
 	"github.com/Mikael-Gustavsson/pathlatch/internal/config"
 	"github.com/Mikael-Gustavsson/pathlatch/internal/fsguard"
+	"github.com/Mikael-Gustavsson/pathlatch/internal/policy"
 )
 
 type fixture struct {
@@ -252,64 +253,100 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// server is a running "pathlatch serve" started by startServe.
+type server struct {
+	t         *testing.T
+	f         *fixture
+	addr      string
+	out, errb *lockedBuf
+	stop      func() int
+}
+
+// startServe runs "pathlatch serve" for f until the test ends.
+func startServe(t *testing.T, f *fixture) *server {
+	t.Helper()
+	geteuid = func() int { return 1000 }
+	pollInterval = 50 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &server{t: t, f: f, out: &lockedBuf{}, errb: &lockedBuf{}}
+	done := make(chan int, 1)
+	go func() { done <- run(ctx, []string{"serve", "-config", f.conf}, s.out, s.errb) }()
+	stopped := false
+	code := 0
+	s.stop = func() int {
+		if !stopped {
+			stopped = true
+			cancel()
+			select {
+			case code = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("serve did not stop")
+			}
+		}
+		return code
+	}
+	t.Cleanup(func() { s.stop(); geteuid = os.Geteuid; pollInterval = 5 * time.Second })
+	re := regexp.MustCompile(`listening on (127\.0\.0\.1:\d+)`)
+	waitFor(t, "listening", func() bool {
+		select {
+		case code := <-done:
+			t.Fatalf("serve exited with %d: %s", code, s.errb.String())
+		default:
+		}
+		return re.MatchString(s.errb.String())
+	})
+	s.addr = re.FindStringSubmatch(s.errb.String())[1]
+	return s
+}
+
+func (s *server) dial() (*sftp.Client, *ssh.Client) {
+	s.t.Helper()
+	c, err := ssh.Dial("tcp", s.addr, &ssh.ClientConfig{User: "x", Auth: []ssh.AuthMethod{ssh.PublicKeys(s.f.signer)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	sc, err := sftp.NewClient(c)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return sc, c
+}
+
+func (s *server) canRead(p string) bool {
+	sc, c := s.dial()
+	defer c.Close()
+	defer sc.Close()
+	fh, err := sc.Open(p)
+	if err != nil {
+		return false
+	}
+	fh.Close()
+	return true
+}
+
 // End to end: start the server, read a file, then change the rules file
 // and see the change take effect; a broken rules file keeps the old rules.
 func TestServeAndReload(t *testing.T) {
 	f := newFixture(t)
-	geteuid = func() int { return 1000 }
-	pollInterval = 50 * time.Millisecond
-	defer func() { geteuid = os.Geteuid; pollInterval = 5 * time.Second }()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	var out, errb lockedBuf
-	done := make(chan int)
-	go func() { done <- run(ctx, []string{"serve", "-config", f.conf}, &out, &errb) }()
-
-	re := regexp.MustCompile(`listening on (127\.0\.0\.1:\d+)`)
-	waitFor(t, "listening", func() bool { return re.MatchString(errb.String()) })
-	addr := re.FindStringSubmatch(errb.String())[1]
-
-	dialSFTP := func() (*sftp.Client, *ssh.Client) {
-		c, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{User: "x", Auth: []ssh.AuthMethod{ssh.PublicKeys(f.signer)},
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second})
-		if err != nil {
-			t.Fatal(err)
-		}
-		s, err := sftp.NewClient(c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return s, c
-	}
-	canRead := func(p string) bool {
-		s, c := dialSFTP()
-		defer c.Close()
-		defer s.Close()
-		fh, err := s.Open(p)
-		if err != nil {
-			return false
-		}
-		fh.Close()
-		return true
-	}
-
+	s := startServe(t, f)
 	target := f.data + "/public/a.txt"
-	if !canRead(target) {
+	if !s.canRead(target) {
 		t.Fatal("cannot read allowed file")
 	}
 	// Remove the read rule: access stops after the file is picked up.
 	f.writeRules(t, "[anna]\nwrite DATA/projects/*.md\n")
-	waitFor(t, "reload", func() bool { return strings.Count(out.String(), `"event":"reload","result":"ok"`) >= 1 })
-	if canRead(target) {
+	waitFor(t, "reload", func() bool { return strings.Count(s.out.String(), `"event":"reload","result":"ok"`) >= 1 })
+	if s.canRead(target) {
 		t.Error("read still allowed after rule removed")
 	}
 	// A broken rules file is rejected and the previous rules stay in force.
 	f.writeRules(t, "[anna]\nread DATA/public/**\nnonsense\n")
-	waitFor(t, "failed reload", func() bool { return strings.Contains(out.String(), `"event":"reload","result":"error"`) })
-	if canRead(target) {
+	waitFor(t, "failed reload", func() bool { return strings.Contains(s.out.String(), `"event":"reload","result":"error"`) })
+	if s.canRead(target) {
 		t.Error("broken rules file took effect")
 	}
-	if !strings.Contains(errb.String(), "reload failed; previous configuration kept") {
+	if !strings.Contains(s.errb.String(), "reload failed; previous configuration kept") {
 		t.Error("failed reload not reported")
 	}
 	// The audit log file gets the same entries as stdout.
@@ -317,14 +354,41 @@ func TestServeAndReload(t *testing.T) {
 	if !strings.Contains(string(b), `"event":"reload"`) {
 		t.Error("log file not written")
 	}
-	cancel()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Errorf("serve exit code %d: %s", code, errb.String())
+	if code := s.stop(); code != 0 {
+		t.Errorf("serve exit code %d: %s", code, s.errb.String())
+	}
+}
+
+// PL-03: rules over a case-insensitive filesystem stop the service from
+// starting, and a reload that adds one keeps the previous rules.
+func TestCaseInsensitiveFilesystemChecked(t *testing.T) {
+	f := newFixture(t)
+	checkCaseSensitive = func(p *policy.Engine) error {
+		for _, r := range p.AllRoots() {
+			if strings.HasSuffix(r, "/projects") {
+				return errors.New("rules reach " + r + ": case-insensitive filesystem (9p)")
+			}
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("serve did not stop")
+		return nil
+	}
+	defer func() { checkCaseSensitive = fsguard.CheckCaseSensitive }()
+	f.writeRules(t, "[anna]\nread DATA/projects/**\n")
+	geteuid = func() int { return 1000 }
+	defer func() { geteuid = os.Geteuid }()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if code, _, errs := run3(ctx, "serve", "-config", f.conf); code != 1 || !strings.Contains(errs, "case-insensitive") {
+		t.Fatalf("serve over a case-insensitive filesystem: code %d: %s", code, errs)
+	}
+	f.writeRules(t, "[anna]\nread DATA/public/**\n")
+	s := startServe(t, f)
+	f.writeRules(t, "[anna]\nread DATA/public/**\nread DATA/projects/**\n")
+	waitFor(t, "failed reload", func() bool { return strings.Contains(s.out.String(), `"event":"reload","result":"error"`) })
+	if s.canRead(f.data + "/projects/plan.md") {
+		t.Error("rules over a case-insensitive filesystem took effect on reload")
+	}
+	if !s.canRead(f.data + "/public/a.txt") {
+		t.Error("previous rules lost")
 	}
 }
 

@@ -222,3 +222,119 @@ func TestHardLinksRefused(t *testing.T) {
 		t.Errorf("ordinary file: %v", err)
 	}
 }
+
+// fakeFS makes the filesystem checks report the given type and flags for
+// the directories named, as if they were mounted from vfat, 9p or a
+// casefolded ext4 directory. Tests cannot mount those without root.
+func fakeFS(t *testing.T, magic map[string]int64, flags map[string]uint32) {
+	t.Helper()
+	ino := func(fd int) uint64 {
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Ino
+	}
+	inoOf := func(p string) uint64 {
+		var st unix.Stat_t
+		if err := unix.Stat(p, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Ino
+	}
+	byIno := map[uint64]string{}
+	for p := range magic {
+		byIno[inoOf(p)] = p
+	}
+	for p := range flags {
+		byIno[inoOf(p)] = p
+	}
+	savedType, savedFlags := fsType, dirFlags
+	fsType = func(fd int) (int64, error) {
+		if m, ok := magic[byIno[ino(fd)]]; ok {
+			return m, nil
+		}
+		return savedType(fd)
+	}
+	dirFlags = func(fd int) (uint32, error) {
+		if f, ok := flags[byIno[ino(fd)]]; ok {
+			return f, nil
+		}
+		return savedFlags(fd)
+	}
+	t.Cleanup(func() { fsType, dirFlags = savedType, savedFlags })
+}
+
+// PL-03: on a case-insensitive filesystem a deny rule could be bypassed by
+// changing the case of a name, so such filesystems are never served.
+func TestCaseInsensitiveFilesystemsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		magic int64
+		flags uint32
+	}{
+		{"vfat", 0x4d44, 0},
+		{"9p (WSL drvfs)", 0x01021997, 0},
+		{"cifs", 0xff534d42, 0},
+		{"exfat", 0x2011bab0, 0},
+		{"ntfs3", 0x7366746e, 0},
+		{"ext4 casefold", 0xef53, fsCasefoldFL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tree(t)
+			g := guardFor(t, root)
+			if tc.flags != 0 {
+				fakeFS(t, nil, map[string]uint32{root + "/public": tc.flags})
+			} else {
+				fakeFS(t, map[string]int64{root + "/public": tc.magic}, nil)
+			}
+			for _, p := range []string{"/public/a.txt", "/public/deep/b.txt", "/public/missing.txt"} {
+				if _, err := readAll(t, g, root+p); !errors.Is(err, fs.ErrPermission) {
+					t.Errorf("read %s: %v, want permission denied", p, err)
+				}
+			}
+			if _, _, err := g.Stat("anna", root+"/public/a.txt"); !errors.Is(err, fs.ErrPermission) {
+				t.Errorf("stat: %v, want permission denied", err)
+			}
+			if _, _, err := g.List("anna", root+"/public"); !errors.Is(err, fs.ErrPermission) {
+				t.Errorf("list: %v, want permission denied", err)
+			}
+			if err := CheckCaseSensitive(g.Policy()); err == nil || !strings.Contains(err.Error(), "public") {
+				t.Errorf("start-up check: %v, want an error naming the directory", err)
+			}
+			// Other directories are still served.
+			if _, err := readAll(t, g, root+"/projects/plan.md"); err != nil {
+				t.Errorf("read on a case-sensitive filesystem: %v", err)
+			}
+		})
+	}
+}
+
+// PL-03: the check also covers writes, and listings through a symlink
+// into a case-insensitive directory.
+func TestCaseInsensitiveWriteAndLinkTarget(t *testing.T) {
+	root := tree(t)
+	g := guardFor(t, root)
+	fakeFS(t, map[string]int64{root + "/projects": 0x4d44}, nil)
+	if _, _, err := g.OpenWrite("anna", root+"/projects/plan.md", WriteFlags{}); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("write: %v, want permission denied", err)
+	}
+	if _, _, err := g.OpenWrite("anna", root+"/projects/new.md", WriteFlags{Create: true}); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("create: %v, want permission denied", err)
+	}
+	if _, err := readAll(t, g, root+"/public/link-to-plan"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("read through symlink: %v, want permission denied", err)
+	}
+	infos, _, err := g.List("anna", root+"/public")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fi := range infos {
+		if fi.Name() == "link-to-plan" {
+			t.Error("symlink into a case-insensitive directory shown in listing")
+		}
+	}
+	if err := CheckCaseSensitive(guardFor(t, root+"/public").Policy()); err != nil {
+		t.Errorf("rules that only reach case-sensitive directories: %v", err)
+	}
+}
