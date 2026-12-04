@@ -385,3 +385,127 @@ func TestDeniedEventsRateLimited(t *testing.T) {
 		t.Errorf("no summary of suppressed events:\n%s", log)
 	}
 }
+
+func TestMain(m *testing.M) {
+	// Most tests log in from 127.0.0.1 after failed attempts; only the
+	// back-off test wants the delay.
+	backoffBase = 0
+	os.Exit(m.Run())
+}
+
+// silentConns opens n TCP connections that never start the handshake.
+func silentConns(t *testing.T, addr string, n int) []net.Conn {
+	t.Helper()
+	var out []net.Conn
+	for i := 0; i < n; i++ {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		out = append(out, c)
+	}
+	time.Sleep(100 * time.Millisecond)
+	return out
+}
+
+// closedAtOnce reports whether the server closes a new connection without
+// sending its banner.
+func closedAtOnce(t *testing.T, addr string) bool {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		return true
+	}
+	defer c.Close()
+	c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = c.Read(make([]byte, 64))
+	return err != nil
+}
+
+// PL-05: one address may hold at most MaxUnauthPerIP connections in the
+// handshake, however large MaxStartups is.
+func TestUnauthenticatedPerAddressLimited(t *testing.T) {
+	e := setup(t, 0, 0)
+	silent := silentConns(t, e.addr, MaxUnauthPerIP)
+	if !closedAtOnce(t, e.addr) {
+		t.Errorf("connection %d from one address got a banner, limit is %d", MaxUnauthPerIP+1, MaxUnauthPerIP)
+	}
+	silent[0].Close()
+	time.Sleep(100 * time.Millisecond)
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("login after a slot was freed: %v", err)
+	}
+	c.Close()
+}
+
+// PL-05: after failed handshakes an address must wait, twice as long
+// after each failure; a successful login clears the delay.
+func TestFailedHandshakesBackOff(t *testing.T) {
+	backoffBase = 300 * time.Millisecond
+	defer func() { backoffBase = 0 }()
+	e := setup(t, 0, 0)
+	stranger := newSigner(t)
+	if c, err := e.dial(ssh.PublicKeys(stranger)); err == nil {
+		c.Close()
+		t.Fatal("unknown key accepted")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		t.Error("login accepted during the back-off after a failure")
+	}
+	// The server logs after closing, so the client may see the close first.
+	for deadline := time.Now().Add(time.Second); !strings.Contains(e.log.String(), "back-off"); {
+		if time.Now().After(deadline) {
+			t.Fatalf("back-off refusal not logged:\n%s", e.log)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(backoffBase)
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("login after the back-off: %v", err)
+	}
+	c.Close()
+	// The successful login reset the count: one failure waits the base
+	// time again, not four times it.
+	if c, err := e.dial(ssh.PublicKeys(stranger)); err == nil {
+		c.Close()
+	}
+	time.Sleep(backoffBase + 100*time.Millisecond)
+	c, err = e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("back-off not reset by a successful login: %v", err)
+	}
+	c.Close()
+}
+
+// PL-05: the total number of connections is bounded.
+func TestTotalConnectionsLimited(t *testing.T) {
+	maxConns = 3
+	defer func() { maxConns = MaxConns }()
+	e := setup(t, 0, 0)
+	var clients []*ssh.Client
+	for i := 0; i < 3; i++ {
+		c, err := e.dial(ssh.PublicKeys(e.anna))
+		if err != nil {
+			t.Fatalf("login %d: %v", i+1, err)
+		}
+		clients = append(clients, c)
+	}
+	if c, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		c.Close()
+		t.Error("connection over the total limit accepted")
+	}
+	clients[0].Close()
+	time.Sleep(100 * time.Millisecond)
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("login after a connection closed: %v", err)
+	}
+	c.Close()
+	for _, c := range clients[1:] {
+		c.Close()
+	}
+}

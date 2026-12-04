@@ -40,7 +40,34 @@ const (
 	MaxSessionsPerConn = 10
 	// maxAcceptBackoff is the longest pause after a failed Accept.
 	maxAcceptBackoff = time.Second
+	// MaxUnauthPerIP is the number of connections one address may have in
+	// the handshake at once.
+	MaxUnauthPerIP = 2
+	// MaxConns bounds all connections, authenticated or not.
+	MaxConns = 256
+	// MaxBackoff is the longest an address must wait after failed
+	// handshakes; ForgetAfter is how long an address with no connections
+	// is remembered.
+	MaxBackoff  = 5 * time.Minute
+	ForgetAfter = time.Hour
 )
+
+// Values that tests change.
+var (
+	// backoffBase is the wait after the first failed handshake from an
+	// address; it doubles with each further failure up to MaxBackoff. 0
+	// disables the back-off.
+	backoffBase = time.Second
+	maxConns    = MaxConns
+)
+
+// addrState is what the server remembers about one client address.
+type addrState struct {
+	pending  int       // connections in the handshake
+	failures int       // failed handshakes since the last successful login
+	until    time.Time // no new connections before this
+	last     time.Time // last connection or handshake end
+}
 
 // Options configure a Server.
 type Options struct {
@@ -70,6 +97,12 @@ type Server struct {
 	// connections from flooding the log.
 	dropped     atomic.Int64
 	lastDropLog atomic.Int64
+
+	// Per-address limits and the total connection count, under addrMu.
+	addrMu    sync.Mutex
+	addrs     map[string]*addrState
+	total     int
+	lastPrune time.Time
 }
 
 // New creates a server.
@@ -78,7 +111,7 @@ func New(o Options) *Server {
 		o.MaxStartups = DefaultMaxStartups
 	}
 	s := &Server{opts: o, conns: map[*ssh.ServerConn]string{}, done: make(chan struct{}),
-		startups: make(chan struct{}, o.MaxStartups)}
+		startups: make(chan struct{}, o.MaxStartups), addrs: map[string]*addrState{}}
 	s.keys.Store(o.Keys)
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion:     "SSH-2.0-pathlatch",
@@ -192,19 +225,114 @@ func (s *Server) Serve(l net.Listener) error {
 			continue
 		}
 		backoff = 0
+		host := hostOf(nc.RemoteAddr())
+		if reason := s.admit(host); reason != "" {
+			s.refuse(nc, reason)
+			continue
+		}
 		select {
 		case s.startups <- struct{}{}:
-			go s.handle(nc)
+			go s.handle(nc, host)
 		default:
-			s.refuse(nc)
+			s.handshakeDone(host, false, false)
+			s.refuse(nc, fmt.Sprintf("too many unauthenticated connections (limit %d)", cap(s.startups)))
 		}
 	}
 }
 
-// refuse closes a connection that arrived while MaxStartups handshakes
-// were already in progress. At most one log entry is written per 10
-// seconds, with the number of connections refused since the last one.
-func (s *Server) refuse(nc net.Conn) {
+func hostOf(a net.Addr) string {
+	if t, ok := a.(*net.TCPAddr); ok {
+		return t.IP.String()
+	}
+	h, _, err := net.SplitHostPort(a.String())
+	if err != nil {
+		return a.String()
+	}
+	return h
+}
+
+// admit decides whether a new connection from host may start the
+// handshake. It returns the reason for a refusal, or "" and counts the
+// connection.
+func (s *Server) admit(host string) string {
+	s.addrMu.Lock()
+	defer s.addrMu.Unlock()
+	now := time.Now()
+	s.pruneLocked(now)
+	if s.total >= maxConns {
+		return fmt.Sprintf("too many connections (limit %d)", maxConns)
+	}
+	a := s.addrs[host]
+	if a == nil {
+		a = &addrState{}
+		s.addrs[host] = a
+	}
+	a.last = now
+	if now.Before(a.until) {
+		return fmt.Sprintf("address in back-off after %d failed handshakes, for %s more", a.failures, a.until.Sub(now).Round(time.Second))
+	}
+	if a.pending >= MaxUnauthPerIP {
+		return fmt.Sprintf("too many unauthenticated connections from this address (limit %d)", MaxUnauthPerIP)
+	}
+	a.pending++
+	s.total++
+	return ""
+}
+
+// handshakeDone records the end of a handshake from host. A failure
+// doubles the address's back-off; a success clears it. If the connection
+// stays open (ok), it still counts towards the total until connClosed.
+func (s *Server) handshakeDone(host string, ok, stays bool) {
+	s.addrMu.Lock()
+	defer s.addrMu.Unlock()
+	a := s.addrs[host]
+	if a == nil {
+		return
+	}
+	a.pending--
+	a.last = time.Now()
+	if !stays {
+		s.total--
+	}
+	if ok {
+		a.failures, a.until = 0, time.Time{}
+		return
+	}
+	a.failures++
+	if backoffBase > 0 {
+		wait := MaxBackoff
+		if a.failures < 20 {
+			wait = min(backoffBase<<(a.failures-1), MaxBackoff)
+		}
+		a.until = a.last.Add(wait)
+	}
+}
+
+// connClosed releases an authenticated connection's place in the total.
+func (s *Server) connClosed() {
+	s.addrMu.Lock()
+	s.total--
+	s.addrMu.Unlock()
+}
+
+// pruneLocked forgets addresses that have had no connection for
+// ForgetAfter, at most once a minute.
+func (s *Server) pruneLocked(now time.Time) {
+	if now.Sub(s.lastPrune) < time.Minute {
+		return
+	}
+	s.lastPrune = now
+	for h, a := range s.addrs {
+		if a.pending == 0 && now.Sub(a.last) > ForgetAfter && !now.Before(a.until) {
+			delete(s.addrs, h)
+		}
+	}
+}
+
+// refuse closes a connection that may not start the handshake. At most
+// one log entry is written per 10 seconds, with the number of connections
+// refused since the last one, so that a flood cannot flood the log.
+func (s *Server) refuse(nc net.Conn, reason string) {
 	remote := nc.RemoteAddr().String()
 	nc.Close()
 	n := s.dropped.Add(1)
@@ -215,7 +343,7 @@ func (s *Server) refuse(nc net.Conn) {
 	}
 	s.dropped.Add(-n)
 	s.opts.Log.Log(audit.Event{Event: "connect", Remote: remote, Result: audit.Denied,
-		Reason: fmt.Sprintf("too many unauthenticated connections (limit %d); %d refused", cap(s.startups), n)})
+		Reason: fmt.Sprintf("%s; %d connections refused since the last entry", reason, n)})
 }
 
 // Close stops accepting connections and closes all sessions.
@@ -242,13 +370,14 @@ func newSessionID() string {
 	return hex.EncodeToString(b)
 }
 
-func (s *Server) handle(nc net.Conn) {
+func (s *Server) handle(nc net.Conn, host string) {
 	sid := newSessionID()
 	remote := nc.RemoteAddr().String()
 	ic := &idleConn{Conn: nc, idle: s.opts.IdleTimeout}
 	_ = nc.SetDeadline(time.Now().Add(HandshakeTimeout))
 	sconn, chans, reqs, err := ssh.NewServerConn(ic, s.cfg)
 	<-s.startups // the handshake is over, successful or not
+	s.handshakeDone(host, err == nil, err == nil)
 	if err != nil {
 		s.opts.Log.Log(audit.Event{Event: "connect", Session: sid, Remote: remote, Result: audit.Denied, Reason: err.Error()})
 		nc.Close()
@@ -276,6 +405,7 @@ func (s *Server) handle(nc net.Conn) {
 		if lifetime != nil {
 			lifetime.Stop()
 		}
+		s.connClosed()
 		s.mu.Lock()
 		delete(s.conns, sconn)
 		s.mu.Unlock()
