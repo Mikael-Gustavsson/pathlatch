@@ -40,6 +40,7 @@ var (
 	// checkDependencies is replaced in tests: test binaries carry no
 	// module information. sshd's tests check a real build instead.
 	checkDependencies = sshd.CheckDependencies
+	checkKernel       = fsguard.CheckKernel
 )
 
 const usage = `Pathlatch serves selected files over SFTP according to a rules file.
@@ -273,9 +274,11 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "error: refusing to run as root; run pathlatch as its own unprivileged user")
 		return 1
 	}
-	if err := checkDependencies(); err != nil {
-		fmt.Fprintln(stderr, "error: refusing to start:", err)
-		return 1
+	for _, check := range []func() error{checkDependencies, checkKernel} {
+		if err := check(); err != nil {
+			fmt.Fprintln(stderr, "error: refusing to start:", err)
+			return 1
+		}
 	}
 	c, ok := load(s, stderr)
 	if !ok {

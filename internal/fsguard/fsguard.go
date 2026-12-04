@@ -21,10 +21,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"sync/atomic"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -115,11 +113,26 @@ func resolveParent(clean string) (string, error) {
 	return path.Join(realDir, base), nil
 }
 
-// forceFallback makes openNoFollow use the /proc verification path even
-// where openat2 is available. Tests use it to cover both code paths.
-var forceFallback atomic.Bool
+// openat2 is the system call; tests replace it.
+var openat2 = unix.Openat2
 
-var openat2Unavailable atomic.Bool
+// CheckKernel reports whether the kernel has openat2 (Linux 5.6 or later),
+// which Pathlatch needs to open exactly the path it checked. There is no
+// weaker fallback: on an older kernel Pathlatch does not start.
+func CheckKernel() error {
+	fd, err := openat2(unix.AT_FDCWD, "/", &unix.OpenHow{
+		Flags:   unix.O_PATH | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		if errors.Is(err, unix.ENOSYS) {
+			return errors.New("the kernel lacks openat2 (Linux 5.6 or later is required)")
+		}
+		return fmt.Errorf("openat2: %w", err)
+	}
+	unix.Close(fd)
+	return nil
+}
 
 // openNoFollow opens an already resolved absolute path without following
 // any symlink in any component.
@@ -135,42 +148,21 @@ func openNoFollow(real string, flags int, mode uint32) (*os.File, error) {
 	if flags&unix.O_CREAT == 0 {
 		mode = 0 // openat2 rejects a mode without O_CREAT
 	}
-	finish := func(fd int) (*os.File, error) {
-		if flags&unix.O_PATH == 0 {
-			if err := unix.SetNonblock(fd, false); err != nil {
-				unix.Close(fd)
-				return nil, err
-			}
-		}
-		return os.NewFile(uintptr(fd), real), nil
-	}
-	if !forceFallback.Load() && !openat2Unavailable.Load() {
-		fd, err := unix.Openat2(unix.AT_FDCWD, real, &unix.OpenHow{
-			Flags:   uint64(flags),
-			Mode:    uint64(mode),
-			Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-		})
-		if err == nil {
-			return finish(fd)
-		}
-		if !errors.Is(err, unix.ENOSYS) {
-			return nil, &os.PathError{Op: "open", Path: real, Err: err}
-		}
-		openat2Unavailable.Store(true)
-	}
-	// Fallback for kernels without openat2 (before 5.6): refuse a symlink in
-	// the last component, then check through /proc that the descriptor
-	// really refers to the path that was checked.
-	fd, err := unix.Open(real, flags|unix.O_NOFOLLOW, mode)
+	fd, err := openat2(unix.AT_FDCWD, real, &unix.OpenHow{
+		Flags:   uint64(flags),
+		Mode:    uint64(mode),
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: real, Err: err}
 	}
-	actual, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(fd))
-	if err != nil || actual != real {
-		unix.Close(fd)
-		return nil, &os.PathError{Op: "open", Path: real, Err: syscall.ELOOP}
+	if flags&unix.O_PATH == 0 {
+		if err := unix.SetNonblock(fd, false); err != nil {
+			unix.Close(fd)
+			return nil, err
+		}
 	}
-	return finish(fd)
+	return os.NewFile(uintptr(fd), real), nil
 }
 
 // statNoFollow returns information about an already resolved path.

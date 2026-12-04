@@ -18,6 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/Mikael-Gustavsson/pathlatch/internal/config"
+	"github.com/Mikael-Gustavsson/pathlatch/internal/fsguard"
 )
 
 type fixture struct {
@@ -81,6 +82,18 @@ func TestServeChecksDependencies(t *testing.T) {
 	code := run(context.Background(), []string{"serve"}, &stdout, &stderr)
 	if code == 0 || !strings.Contains(stderr.String(), "v0.40.0") {
 		t.Errorf("code %d, stderr %q: want a refusal naming the version", code, stderr.String())
+	}
+}
+
+// PL-09: serve refuses to start on a kernel without openat2.
+func TestServeChecksKernel(t *testing.T) {
+	geteuid = func() int { return 1000 }
+	checkKernel = func() error { return errors.New("the kernel lacks openat2") }
+	defer func() { geteuid = os.Geteuid; checkKernel = fsguard.CheckKernel }()
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"serve"}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "openat2") {
+		t.Errorf("code %d, stderr %q: want a refusal naming openat2", code, stderr.String())
 	}
 }
 

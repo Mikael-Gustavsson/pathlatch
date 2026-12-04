@@ -28,8 +28,8 @@ The archive contains the static `pathlatch` binary, this guide, the
 README, the licence, commented example configuration (`examples/`) and a
 hardened systemd unit (`deploy/pathlatch.service`).
 
-Requirements: Linux, kernel 5.6 or later recommended (`openat2`); older
-kernels use a verified fallback. No other dependencies.
+Requirements: Linux, kernel 5.6 or later (`openat2`); Pathlatch refuses to
+start on older kernels. No other dependencies.
 
 ## 2. Install
 

@@ -57,8 +57,8 @@ client ──SSH──▶ sshd ──▶ sftpfront ──▶ policy ──▶ fs
 
 ## Quick start
 
-Requirements: Linux (kernel 5.6 or later recommended for `openat2`; older
-kernels use a verified fallback). Go 1.26 or later only if you build from
+Requirements: Linux (kernel 5.6 or later, for `openat2`; Pathlatch refuses
+to start on older kernels). Go 1.26 or later only if you build from
 source.
 
 **From a release (recommended):** download the archive for your CPU from
@@ -203,7 +203,7 @@ valid key, trying to:
 | Use a FIDO2 key without touching it | `golang.org/x/crypto` ≥ 0.52.0 enforces the user-presence flag (CVE-2026-39831); Pathlatch never sets `no-touch-required`, and refuses to start if built with an older library |
 | Get a shell, run commands, open tunnels | Only the `sftp` subsystem is served; everything else is refused and logged |
 | Escape with `..` or symlinks | Rules are matched against the fully resolved path |
-| Swap a directory for a symlink between check and open | The checked path is opened with `openat2(RESOLVE_NO_SYMLINKS)`; on old kernels the opened descriptor is verified through `/proc/self/fd` |
+| Swap a directory for a symlink between check and open | The checked path is opened with `openat2(RESOLVE_NO_SYMLINKS)`; without `openat2` (kernel before 5.6) the service does not start |
 | Discover file names | Listings are filtered; missing and forbidden files give the same error, also through symlinks that point outside the rules |
 | Overwrite an append-only file | Append-only files are opened with `O_APPEND`, so the kernel puts every write at the end, even with several writers at once; writes must start at the end of the file; truncation is refused |
 | Read the host key, or edit the keys or rules files, through a broad rule | Pathlatch's own files are denied ahead of every rule |

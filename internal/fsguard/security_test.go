@@ -11,99 +11,97 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 // PL-01: a symlink inside an allowed directory that points outside the
 // rules must not reveal which names exist at its target.
 func TestNoExistenceOracleThroughSymlink(t *testing.T) {
-	bothModes(t, func(t *testing.T) {
-		root := tree(t)
-		g := guardFor(t, root)
-		paths := []string{
-			root + "/public/dirlink/does-not-exist.csv", // target dir exists, file does not
-			root + "/public/dirlink/personal.csv",       // exists, forbidden
-			root + "/public/dirlink/nodir/x.csv",        // missing directory below the link
+	root := tree(t)
+	g := guardFor(t, root)
+	paths := []string{
+		root + "/public/dirlink/does-not-exist.csv", // target dir exists, file does not
+		root + "/public/dirlink/personal.csv",       // exists, forbidden
+		root + "/public/dirlink/nodir/x.csv",        // missing directory below the link
+	}
+	for _, p := range paths {
+		if _, err := readAll(t, g, p); !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("read %s: %v, want permission denied", p, err)
 		}
-		for _, p := range paths {
-			if _, err := readAll(t, g, p); !errors.Is(err, fs.ErrPermission) {
-				t.Errorf("read %s: %v, want permission denied", p, err)
-			}
-			if _, _, err := g.Stat("anna", p); !errors.Is(err, fs.ErrPermission) {
-				t.Errorf("stat %s: %v, want permission denied", p, err)
-			}
+		if _, _, err := g.Stat("anna", p); !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("stat %s: %v, want permission denied", p, err)
 		}
-		// A dangling symlink must not reveal whether its target exists either.
-		if err := os.Symlink("../secret/missing", filepath.Join(root, "public/dangling")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readAll(t, g, root+"/public/dangling/x"); !errors.Is(err, fs.ErrPermission) {
-			t.Errorf("read through dangling link: %v, want permission denied", err)
-		}
-		// Missing files inside the rules, with no symlink on the way, are
-		// still reported as missing.
-		if _, err := readAll(t, g, root+"/public/missing.txt"); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("missing allowed file: %v, want not exist", err)
-		}
-		if _, err := readAll(t, g, root+"/public/nodir/missing.txt"); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("missing allowed file in missing dir: %v, want not exist", err)
-		}
-		// A symlink that stays inside the rules keeps "not found".
-		if err := os.Symlink("deep", filepath.Join(root, "public/deeplink")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := readAll(t, g, root+"/public/deeplink/missing.txt"); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("missing file behind an allowed symlink: %v, want not exist", err)
-		}
-	})
+	}
+	// A dangling symlink must not reveal whether its target exists either.
+	if err := os.Symlink("../secret/missing", filepath.Join(root, "public/dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAll(t, g, root+"/public/dangling/x"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("read through dangling link: %v, want permission denied", err)
+	}
+	// Missing files inside the rules, with no symlink on the way, are
+	// still reported as missing.
+	if _, err := readAll(t, g, root+"/public/missing.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing allowed file: %v, want not exist", err)
+	}
+	if _, err := readAll(t, g, root+"/public/nodir/missing.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing allowed file in missing dir: %v, want not exist", err)
+	}
+	// A symlink that stays inside the rules keeps "not found".
+	if err := os.Symlink("deep", filepath.Join(root, "public/deeplink")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAll(t, g, root+"/public/deeplink/missing.txt"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing file behind an allowed symlink: %v, want not exist", err)
+	}
 }
 
 // PL-02: two handles appending to the same file must never overwrite each
 // other's data.
 func TestAppendRaceAcrossHandles(t *testing.T) {
-	bothModes(t, func(t *testing.T) {
-		root := tree(t)
-		g := guardFor(t, root)
-		p := root + "/logs/app.log"
-		before, err := os.Stat(p)
+	root := tree(t)
+	g := guardFor(t, root)
+	p := root + "/logs/app.log"
+	before, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var accepted atomic.Int64
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		w, _, err := g.OpenWrite("anna", p, WriteFlags{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		var accepted atomic.Int64
-		var wg sync.WaitGroup
-		for i := 0; i < 4; i++ {
-			w, _, err := g.OpenWrite("anna", p, WriteFlags{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer w.Close()
-			if !w.AppendOnly() {
-				t.Fatal("append rule gave a writer that is not append-only")
-			}
-			wg.Add(1)
-			go func(w Writer) {
-				defer wg.Done()
-				buf := []byte("0123456789\n")
-				for j := 0; j < 2000; j++ {
-					size, _ := w.Size()
-					if n, err := w.WriteAt(buf, size); err == nil {
-						accepted.Add(int64(n))
-					}
+		defer w.Close()
+		if !w.AppendOnly() {
+			t.Fatal("append rule gave a writer that is not append-only")
+		}
+		wg.Add(1)
+		go func(w Writer) {
+			defer wg.Done()
+			buf := []byte("0123456789\n")
+			for j := 0; j < 2000; j++ {
+				size, _ := w.Size()
+				if n, err := w.WriteAt(buf, size); err == nil {
+					accepted.Add(int64(n))
 				}
-			}(w)
-		}
-		wg.Wait()
-		after, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if grew := after.Size() - before.Size(); grew != accepted.Load() {
-			t.Errorf("accepted %d bytes but the file grew by %d: appended data was overwritten", accepted.Load(), grew)
-		}
-		body, _ := os.ReadFile(p)
-		if !strings.HasPrefix(string(body), "line1\n") {
-			t.Errorf("original content overwritten: %q", body[:20])
-		}
-	})
+			}
+		}(w)
+	}
+	wg.Wait()
+	after, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grew := after.Size() - before.Size(); grew != accepted.Load() {
+		t.Errorf("accepted %d bytes but the file grew by %d: appended data was overwritten", accepted.Load(), grew)
+	}
+	body, _ := os.ReadFile(p)
+	if !strings.HasPrefix(string(body), "line1\n") {
+		t.Errorf("original content overwritten: %q", body[:20])
+	}
 }
 
 // PL-02: the append-only check itself still holds with O_APPEND.
@@ -163,5 +161,21 @@ func TestNewFilesNotWorldReadable(t *testing.T) {
 	}
 	if fi.Mode().Perm()&0o007 != 0 {
 		t.Errorf("new file mode %v: readable or writable by others", fi.Mode().Perm())
+	}
+}
+
+// PL-09: without openat2 (kernels before 5.6) Pathlatch refuses to work
+// instead of falling back to a weaker check.
+func TestNoOpenat2Refused(t *testing.T) {
+	root := tree(t)
+	g := guardFor(t, root)
+	saved := openat2
+	openat2 = func(int, string, *unix.OpenHow) (int, error) { return -1, unix.ENOSYS }
+	defer func() { openat2 = saved }()
+	if err := CheckKernel(); err == nil {
+		t.Error("CheckKernel passed without openat2")
+	}
+	if _, err := readAll(t, g, root+"/public/a.txt"); err == nil {
+		t.Error("file opened without openat2")
 	}
 }
