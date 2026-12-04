@@ -264,6 +264,7 @@ func (s *Server) handle(nc net.Conn) {
 	s.mu.Unlock()
 	start := time.Now()
 	s.opts.Log.Log(audit.Event{Event: "login", Session: sid, Remote: remote, Identity: id, Key: fp, Result: audit.Allowed})
+	sess := &sftpfront.Session{ID: sid, Identity: id, Key: fp, Remote: remote, Guard: s.opts.Guard, Log: s.opts.Log}
 	var lifetime *time.Timer
 	if s.opts.MaxSession > 0 {
 		lifetime = time.AfterFunc(s.opts.MaxSession, func() {
@@ -278,11 +279,11 @@ func (s *Server) handle(nc net.Conn) {
 		s.mu.Lock()
 		delete(s.conns, sconn)
 		s.mu.Unlock()
+		sess.Close()
 		s.opts.Log.Log(audit.Event{Event: "logout", Session: sid, Remote: remote, Identity: id, Key: fp, Result: audit.OK,
 			Reason: fmt.Sprintf("session lasted %s", time.Since(start).Round(time.Second))})
 	}()
 
-	sess := &sftpfront.Session{ID: sid, Identity: id, Key: fp, Remote: remote, Guard: s.opts.Guard, Log: s.opts.Log}
 	go s.globalRequests(sess, reqs)
 	var open atomic.Int32
 	for nch := range chans {

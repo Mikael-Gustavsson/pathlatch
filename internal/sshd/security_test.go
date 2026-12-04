@@ -281,3 +281,107 @@ func TestRuleChangeAppliesToOpenHandles(t *testing.T) {
 		t.Errorf("plan.md changed to %q", b)
 	}
 }
+
+// switchWriter fails every write while fail is set, as a full disk would.
+type switchWriter struct {
+	w    io.Writer
+	fail atomic.Bool
+}
+
+func (s *switchWriter) Write(p []byte) (int, error) {
+	if s.fail.Load() {
+		return 0, syscall.ENOSPC
+	}
+	return s.w.Write(p)
+}
+
+// restart replaces e's server with one built from o (HostKey, Keys and
+// Guard are taken from the old one).
+func (e *env) restart(o Options) {
+	e.t.Helper()
+	old := e.srv.opts
+	e.srv.Close()
+	o.HostKey, o.Keys, o.Guard = old.HostKey, old.Keys, old.Guard
+	e.srv = New(o)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.addr = l.Addr().String()
+	go e.srv.Serve(l)
+	e.t.Cleanup(func() { e.srv.Close() })
+}
+
+// PL-13: while the audit log cannot be written, no file is opened, listed
+// or shown; access resumes when the log works again.
+func TestNoAccessWithoutAuditLog(t *testing.T) {
+	e := setup(t, 0, 0)
+	sw := &switchWriter{w: e.log}
+	e.restart(Options{Log: audit.New(sw)})
+	sc, _ := e.sftp(e.anna)
+	open, err := sc.Open(e.root + "/public/a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+
+	sw.fail.Store(true)
+	if f, err := sc.Open(e.root + "/public/a.txt"); err == nil {
+		f.Close()
+		t.Error("file opened while the audit log fails")
+	}
+	if _, err := sc.OpenFile(e.root+"/projects/new.md", os.O_WRONLY|os.O_CREATE); err == nil {
+		t.Error("file created while the audit log fails")
+	}
+	if _, err := sc.ReadDir(e.root + "/public"); err == nil {
+		t.Error("directory listed while the audit log fails")
+	}
+	if _, err := sc.Stat(e.root + "/public/a.txt"); err == nil {
+		t.Error("file shown while the audit log fails")
+	}
+	// Files already open stay usable.
+	if _, err := open.ReadAt(make([]byte, 4), 0); err != nil {
+		t.Errorf("read on a file opened before the failure: %v", err)
+	}
+
+	sw.fail.Store(false)
+	f, err := sc.Open(e.root + "/public/a.txt")
+	if err != nil {
+		t.Fatalf("open after the log recovered: %v", err)
+	}
+	f.Close()
+}
+
+// PL-13: a client cannot flood the log with refusals: at most
+// MaxDeniedPerSecond denied events per session and second are written,
+// and the rest are counted in a summary line.
+func TestDeniedEventsRateLimited(t *testing.T) {
+	e := setup(t, 0, 0)
+	sc, c := e.sftp(e.anna)
+	const tries = 200
+	for i := 0; i < tries; i++ {
+		if f, err := sc.Open(e.root + "/secret/personal.csv"); err == nil {
+			f.Close()
+			t.Fatal("secret opened")
+		}
+	}
+	sc.Close()
+	c.Close()
+	waitLog := func(s string) {
+		for deadline := time.Now().Add(3 * time.Second); !strings.Contains(e.log.String(), s); {
+			if time.Now().After(deadline) {
+				t.Fatalf("log lacks %q:\n%s", s, e.log)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitLog(`"event":"logout"`)
+	log := e.log.String()
+	denied := strings.Count(log, `"result":"denied"`)
+	if denied >= tries {
+		t.Errorf("%d denied events written for %d refusals: not limited", denied, tries)
+	}
+	if !strings.Contains(log, "denied events not logged") {
+		t.Errorf("no summary of suppressed events:\n%s", log)
+	}
+}

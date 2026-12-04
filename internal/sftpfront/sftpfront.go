@@ -8,10 +8,13 @@ package sftpfront
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pkg/sftp"
 
@@ -28,6 +31,87 @@ type Session struct {
 	Remote   string // client address
 	Guard    *fsguard.Guard
 	Log      *audit.Logger
+
+	// Rate limit for denied events (see log).
+	mu         sync.Mutex
+	window     time.Time
+	inWindow   int
+	suppressed int
+}
+
+// MaxDeniedPerSecond bounds the denied events one session writes to the
+// audit log per second. Further refusals in the same second are counted
+// and reported in one summary line, so that a client cannot flood the log.
+// Nothing is lost that grants access: suppressed events are refusals.
+const MaxDeniedPerSecond = 20
+
+// log writes an event, unless it is a refusal over the rate limit. It
+// returns the logger's error: an access whose record could not be written
+// must be refused.
+func (s *Session) log(e audit.Event) error {
+	s.mu.Lock()
+	now := time.Now()
+	if now.Sub(s.window) >= time.Second {
+		s.flushLocked()
+		s.window, s.inWindow = now, 0
+	}
+	if e.Result == audit.Denied {
+		if s.inWindow >= MaxDeniedPerSecond {
+			s.suppressed++
+			s.mu.Unlock()
+			return nil
+		}
+		s.inWindow++
+	}
+	s.mu.Unlock()
+	return s.Log.Log(e)
+}
+
+// flushLocked writes the summary of suppressed refusals, if any.
+func (s *Session) flushLocked() {
+	if s.suppressed == 0 {
+		return
+	}
+	s.Log.Log(audit.Event{
+		Event: "rate-limit", Session: s.ID, Remote: s.Remote, Identity: s.Identity, Key: s.Key,
+		Result: audit.Denied, Reason: fmt.Sprintf("%d denied events not logged (limit %d per second)", s.suppressed, MaxDeniedPerSecond),
+	})
+	s.suppressed = 0
+}
+
+// Close writes any pending summary. Call it when the session ends.
+func (s *Session) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushLocked()
+}
+
+// errNoAuditLog refuses an access while the audit log cannot be written.
+var errNoAuditLog = fmt.Errorf("audit log cannot be written: %w", fs.ErrPermission)
+
+// logOrRefuse logs an event for an access that succeeded. If the event
+// cannot be written, the access is refused: nothing is opened, listed or
+// shown without a record.
+func (s *Session) logOrRefuse(e audit.Event) error {
+	if err := s.log(e); err != nil {
+		return errNoAuditLog
+	}
+	return nil
+}
+
+// refuseIfLogFailing refuses an access that is not logged when it
+// succeeds, or that would change a file before it is logged, while the
+// audit log is failing. The refusal itself is logged, which also notices
+// when the log works again.
+func (s *Session) refuseIfLogFailing(ev, op, p string) error {
+	if !s.Log.Failing() {
+		return nil
+	}
+	s.log(audit.Event{
+		Event: ev, Session: s.ID, Remote: s.Remote, Identity: s.Identity, Key: s.Key,
+		Op: op, Path: p, Result: audit.Denied, Reason: "audit log cannot be written",
+	})
+	return sftp.ErrSSHFxPermissionDenied
 }
 
 // Handlers returns the pkg/sftp handlers for this session.
@@ -68,7 +152,7 @@ func (s *Session) event(ev, op, p string, res fsguard.Resolved, err error) audit
 }
 
 func (s *Session) denyUnsupported(op, p string) error {
-	s.Log.Log(audit.Event{
+	s.log(audit.Event{
 		Event: op, Session: s.ID, Remote: s.Remote, Identity: s.Identity, Key: s.Key,
 		Op: op, Path: p, Result: audit.Denied, Reason: "operation not supported",
 	})
@@ -92,8 +176,12 @@ func clientError(err error) error {
 // Fileread implements sftp.FileReader.
 func (s *Session) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	f, res, err := s.Guard.OpenRead(s.Identity, r.Filepath)
-	s.Log.Log(s.event("open", "read", r.Filepath, res, err))
 	if err != nil {
+		s.log(s.event("open", "read", r.Filepath, res, err))
+		return nil, clientError(err)
+	}
+	if err := s.logOrRefuse(s.event("open", "read", r.Filepath, res, nil)); err != nil {
+		f.Close()
 		return nil, clientError(err)
 	}
 	return &trackedFile{s: s, path: r.Filepath, real: res.Real, r: f, closer: f}, nil
@@ -112,6 +200,9 @@ func (s *Session) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
 
 func (s *Session) openWrite(r *sftp.Request) (*trackedFile, error) {
 	pf := r.Pflags()
+	if err := s.refuseIfLogFailing("open", "write", r.Filepath); err != nil {
+		return nil, err
+	}
 	w, res, err := s.Guard.OpenWrite(s.Identity, r.Filepath, fsguard.WriteFlags{
 		Read: pf.Read, Create: pf.Creat, Trunc: pf.Trunc, Excl: pf.Excl,
 	})
@@ -119,8 +210,12 @@ func (s *Session) openWrite(r *sftp.Request) (*trackedFile, error) {
 	if err == nil && w.AppendOnly() {
 		op = "append"
 	}
-	s.Log.Log(s.event("open", op, r.Filepath, res, err))
 	if err != nil {
+		s.log(s.event("open", op, r.Filepath, res, err))
+		return nil, clientError(err)
+	}
+	if err := s.logOrRefuse(s.event("open", op, r.Filepath, res, nil)); err != nil {
+		w.Close()
 		return nil, clientError(err)
 	}
 	need := policy.OpWrite
@@ -149,7 +244,7 @@ type trackedFile struct {
 func (t *trackedFile) recheck(ev string, op policy.Op) error {
 	err := t.s.Guard.Recheck(t.s.Identity, t.real, op)
 	if err != nil {
-		t.s.Log.Log(t.s.event(ev, op.String(), t.path, fsguard.Resolved{Real: t.real}, err))
+		t.s.log(t.s.event(ev, op.String(), t.path, fsguard.Resolved{Real: t.real}, err))
 		return clientError(err)
 	}
 	return nil
@@ -183,8 +278,7 @@ func (t *trackedFile) WriteAt(p []byte, off int64) (int, error) {
 	n, err := t.w.WriteAt(p, off)
 	t.written.Add(int64(n))
 	if err != nil {
-		e := t.s.event("write", "append", t.path, fsguard.Resolved{Real: t.real}, err)
-		t.s.Log.Log(e)
+		t.s.log(t.s.event("write", "append", t.path, fsguard.Resolved{Real: t.real}, err))
 		return n, clientError(err)
 	}
 	return n, nil
@@ -215,15 +309,21 @@ func (s *Session) Filecmd(r *sftp.Request) error {
 			return s.denyUnsupported("chmod/chown", r.Filepath)
 		}
 		if flags.Size {
+			if err := s.refuseIfLogFailing("setstat", "truncate", r.Filepath); err != nil {
+				return err
+			}
 			res, err := s.Guard.Truncate(s.Identity, r.Filepath, int64(attrs.Size))
-			s.Log.Log(s.event("setstat", "truncate", r.Filepath, res, err))
+			s.log(s.event("setstat", "truncate", r.Filepath, res, err))
 			if err != nil {
 				return clientError(err)
 			}
 		}
 		if flags.Acmodtime {
+			if err := s.refuseIfLogFailing("setstat", "set-times", r.Filepath); err != nil {
+				return err
+			}
 			res, err := s.Guard.SetTimes(s.Identity, r.Filepath, int64(attrs.Atime), int64(attrs.Mtime))
-			s.Log.Log(s.event("setstat", "set-times", r.Filepath, res, err))
+			s.log(s.event("setstat", "set-times", r.Filepath, res, err))
 			if err != nil {
 				return clientError(err)
 			}
@@ -250,16 +350,23 @@ func (s *Session) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	switch r.Method {
 	case "List":
 		infos, res, err := s.Guard.List(s.Identity, r.Filepath)
-		s.Log.Log(s.event("list", "list", r.Filepath, res, err))
+		if err == nil {
+			err = s.logOrRefuse(s.event("list", "list", r.Filepath, res, nil))
+		} else {
+			s.log(s.event("list", "list", r.Filepath, res, err))
+		}
 		if err != nil {
 			return nil, clientError(err)
 		}
 		return listerAt(infos), nil
 	case "Stat", "Lstat":
+		if err := s.refuseIfLogFailing("stat", "stat", r.Filepath); err != nil {
+			return nil, err
+		}
 		fi, res, err := s.Guard.Stat(s.Identity, r.Filepath)
 		if err != nil {
 			// Successful stats are frequent and harmless; log refusals.
-			s.Log.Log(s.event("stat", "stat", r.Filepath, res, err))
+			s.log(s.event("stat", "stat", r.Filepath, res, err))
 			return nil, clientError(err)
 		}
 		return listerAt{fi}, nil
