@@ -3,6 +3,7 @@ package config
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -180,21 +181,35 @@ func OpenLogFile(path string) (io.WriteCloser, error) {
 	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640)
 }
 
-// Stamp identifies a version of a file by modification time and size. It
-// is used to notice edits to the keys and rules files.
+// Stamp identifies a version of a file, to notice edits to the keys and
+// rules files. It covers the inode (a file replaced by rename), the change
+// time (which, unlike the modification time, cannot be set back) and a
+// SHA-256 of the content, so that no edit goes unnoticed.
 type Stamp struct {
-	ModTime int64
-	Size    int64
-	Exists  bool
+	Ino    uint64
+	Ctime  int64
+	Sum    [sha256.Size]byte
+	Exists bool
 }
 
 // FileStamp returns the current stamp of path.
 func FileStamp(path string) Stamp {
-	fi, err := os.Stat(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return Stamp{}
 	}
-	return Stamp{ModTime: fi.ModTime().UnixNano(), Size: fi.Size(), Exists: true}
+	defer f.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		return Stamp{}
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return Stamp{}
+	}
+	s := Stamp{Ino: st.Ino, Ctime: st.Ctim.Nano(), Exists: true}
+	h.Sum(s.Sum[:0])
+	return s
 }
 
 // FileExists reports whether path exists.

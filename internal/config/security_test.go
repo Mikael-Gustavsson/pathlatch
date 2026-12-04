@@ -81,3 +81,26 @@ func TestValidKeysAndIntersect(t *testing.T) {
 		t.Errorf("missing keys file gave %d keys", len(got.List))
 	}
 }
+
+// PL-06: an edit that keeps the size and resets the modification time is
+// still noticed.
+func TestFileStampSeesSameSizeEdit(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "rules")
+	if err := os.WriteFile(p, []byte("[anna]\nread /data/a/**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(p)
+	before := FileStamp(p)
+	if err := os.WriteFile(p, []byte("[anna]\nread /data/b/**\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, fi.ModTime(), fi.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if FileStamp(p) == before {
+		t.Error("same-size edit with restored mtime not noticed")
+	}
+	if FileStamp(p) != FileStamp(p) {
+		t.Error("stamp of an unchanged file differs")
+	}
+}
