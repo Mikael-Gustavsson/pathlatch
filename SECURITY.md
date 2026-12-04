@@ -23,7 +23,8 @@ applies, or negotiate an algorithm that uses SHA-1, MD5, CBC, RC4 or 3DES.
 
 Out of scope: attacks that need root on the server; rules files that
 grant more than intended (use `pathlatch check` and `pathlatch explain`);
-and the case-insensitive filesystems the README lists as undetectable
+attacks by local users who can write the directories above the served
+files (see below); and the case-insensitive filesystems the README lists as undetectable
 (ZFS with `casesensitivity=insensitive`, case-insensitive JFS, FUSE over a
 case-insensitive filesystem).
 
@@ -31,14 +32,15 @@ case-insensitive filesystem).
 
 These are documented behaviour, not vulnerabilities:
 
-- **Configuration permissions are checked one level up.** At start and on
-  reload, Pathlatch refuses settings, keys and rules files (and the
-  directories that hold them) that the service account, its group or
-  others can write. It does not check the directories above those, nor the
-  directory of a symlink's target: if the service account can write a
-  parent directory, or a symlinked file's real directory, it could replace
-  the configuration. With the files in `/etc/pathlatch`, owned by root and
-  not symlinked, as the README installs them, there is no such directory.
+- **Directories swapped by local users.** Pathlatch resolves a path,
+  checks the rules on the real path and then opens that path with
+  `openat2(RESOLVE_NO_SYMLINKS)`, so no symlink can be swapped in between.
+  A real directory can still be renamed into its place in that window by a
+  local user who can write a directory above the served files. Pathlatch
+  does not defend against this: the served trees are meant to be written
+  only by the data stewards, and the service account's Unix permissions
+  still limit what can be reached. Do not give other local users write
+  access above the served directories.
 - **Metadata is shown without an audit entry.** Size and times of files the
   identity may read are returned without a log entry; every refusal, open,
   listing and change is logged.

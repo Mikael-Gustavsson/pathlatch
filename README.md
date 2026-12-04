@@ -100,8 +100,10 @@ barrier.
 
 Pathlatch refuses to start as root, or with any Linux capability. It also
 refuses a configuration it could change itself: the settings, keys and
-rules files and their directories must not be writable by the `pathlatch`
-user, its group or others. Owned by root, group `pathlatch`, with mode
+rules files and every directory above them, up to `/`, must not be
+writable by the `pathlatch` user, its group or others, nor owned by
+`pathlatch`; the files must not be symlinks, and symlinked directories
+are checked where they lead. Owned by root, group `pathlatch`, with mode
 0640 for the files and 0750 for the directory, as above, is right: the
 service can read them, and other local users cannot see the identities
 and directory layout the rules reveal.
@@ -294,7 +296,7 @@ valid key, trying to:
 | Discover file names | Listings are filtered; missing and forbidden files give the same error, also through symlinks that point outside the rules |
 | Overwrite an append-only file | Append-only files are opened with `O_APPEND`, so the kernel puts every write at the end, even with several writers at once; writes must start at the end of the file; truncation is refused |
 | Read the host key, or edit the keys or rules files, through a broad rule | Pathlatch's own files, and everything in the configuration and host key directories, are denied ahead of every rule |
-| Change the rules after taking over the service process | The service refuses to start (and keeps the old configuration on reload) if it can write its settings, keys or rules files or their directories; it refuses to run with capabilities; the unit makes the filesystem read-only except where `ReadWritePaths=` allows |
+| Change the rules after taking over the service process | The service refuses to start (and keeps the old configuration on reload) if it can write or owns its settings, keys or rules files or any directory above them, also behind symlinked directories; the files are never read through a symlink; it refuses to run with capabilities; the unit makes the filesystem read-only except where `ReadWritePaths=` allows |
 | Exhaust the service with connections | At most 256 connections in all, 16 per identity, 64 in the handshake at once and 2 in the handshake per address (more are closed at once); after a failed handshake an address waits 1 s, doubling up to 5 minutes; at most 10 sessions per connection; a failed `accept` (for example out of file descriptors) is retried instead of stopping the service |
 | Exhaust the CPU with long paths or many `**` | Paths longer than 4,096 bytes are refused; matching takes time proportional to path length times pattern length |
 | Rename, delete, chmod, chown, mkdir, link | Refused in this version |
@@ -341,7 +343,7 @@ Every guarantee above is tested. Run `go test -race ./...`.
 | FIDO2 keys need touch; the binary has a fixed SSH library | `internal/sshd` `TestFIDO2RequiresTouch`, `TestBuiltBinaryHasSafeCrypto`; `internal/cli` `TestServeChecksDependencies` |
 | Connection and session limits, per address and in all; back-off after failed handshakes; `accept` errors do not stop the service | `TestMaxStartups`, `TestUnauthenticatedPerAddressLimited`, `TestFailedHandshakesBackOff`, `TestTotalConnectionsLimited`, `TestConnectionsPerIdentityLimited`, `TestSessionChannelsLimited`, `TestAcceptErrorDoesNotStopServer` |
 | Pathlatch's own files and directories are never served | `internal/policy` `TestProtectedPathsAlwaysDenied`, `TestProtectedDirsAlwaysDenied`; `internal/cli` `TestOwnFilesNeverReachable` |
-| No start with a configuration Pathlatch could change, or with capabilities; read-only mounts explained | `internal/config` `TestCheckPermissions`; `internal/cli` `TestServeChecksPermissions`, `TestServeChecksCapabilities`; `TestCapabilitiesRefused`, `TestReadOnlyMountHint` |
+| No start with a configuration Pathlatch could change, or with capabilities; read-only mounts explained | `internal/config` `TestCheckPermissions`, `TestCheckPermissionsWholeChain`, `TestConfigSymlinkRefused`; `internal/cli` `TestServeChecksPermissions`, `TestServeChecksCapabilities`; `TestCapabilitiesRefused`, `TestReadOnlyMountHint` |
 | New files are not readable by other users | `TestNewFilesNotWorldReadable` |
 | Long paths and many `**` cannot exhaust the CPU | `TestOverlongPathsRefused`; `internal/glob` `TestDoubleStarMatchingIsLinear`, `TestMatcherAgreesWithReference` |
 | SFTP only: exec, shell, pty, other subsystems, forwarding refused | `TestOnlySFTPIsAvailable` |
@@ -369,10 +371,9 @@ Security-critical code (`internal/policy`, `internal/glob`,
 - No rename, so editors' "safe save" must be off.
 - No `from=` or expiry date for keys (all `authorized_keys` options are
   rejected): restrict source addresses in the firewall.
-- The permission check covers the configuration files and the directories
-  that hold them, not the directories above those nor the targets of
-  symlinks: keep the configuration in `/etc/pathlatch` and do not use
-  symlinks for it (see SECURITY.md).
+- A local user who can rename directories above the served files can, in
+  a short window, swap one real directory for another between the check
+  and the open (see SECURITY.md).
 - No hash-chained audit log yet: someone with write access to the log file
   could edit it. Forward the log off the server (for example journald to a
   remote syslog) if it must be tamper-evident.
