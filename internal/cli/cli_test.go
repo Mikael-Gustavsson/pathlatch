@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+
+	"github.com/Mikael-Gustavsson/pathlatch/internal/config"
 )
 
 type fixture struct {
@@ -62,6 +65,23 @@ func (f *fixture) run(args ...string) (int, string, string) {
 	var out, errb bytes.Buffer
 	code := run(context.Background(), append(args[:1:1], append([]string{"-config", f.conf}, args[1:]...)...), &out, &errb)
 	return code, out.String(), errb.String()
+}
+
+func TestMain(m *testing.M) {
+	// Test binaries have no module information; see TestServeChecksDependencies.
+	checkDependencies = func() error { return nil }
+	os.Exit(m.Run())
+}
+
+func TestServeChecksDependencies(t *testing.T) {
+	geteuid = func() int { return 1000 }
+	checkDependencies = func() error { return errors.New("built with golang.org/x/crypto v0.40.0") }
+	defer func() { geteuid = os.Geteuid; checkDependencies = func() error { return nil } }()
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"serve"}, &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "v0.40.0") {
+		t.Errorf("code %d, stderr %q: want a refusal naming the version", code, stderr.String())
+	}
 }
 
 func TestValidate(t *testing.T) {
@@ -292,5 +312,31 @@ func TestServeAndReload(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("serve did not stop")
+	}
+}
+
+// PL-07: a rule that covers Pathlatch's own files still cannot reach them.
+func TestOwnFilesNeverReachable(t *testing.T) {
+	f := newFixture(t)
+	f.writeRules(t, "[anna]\nwrite "+f.dir+"/**\n")
+	if _, _, err := config.LoadOrCreateHostKey(filepath.Join(f.dir, "host_key")); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(f.dir, "audit.log"), nil, 0o640)
+	code, out, errs := f.run("check", "anna")
+	if code != 0 {
+		t.Fatalf("code %d: %s", code, errs)
+	}
+	for _, own := range []string{"/keys", "/rules", "/pathlatch.conf", "/host_key", "/audit.log"} {
+		if strings.Contains(out, f.dir+own+"\n") {
+			t.Errorf("check lists %s:\n%s", own, out)
+		}
+	}
+	if !strings.Contains(out, f.data+"/public/a.txt") {
+		t.Errorf("check lost ordinary files:\n%s", out)
+	}
+	code, out, _ = f.run("explain", "anna", filepath.Join(f.dir, "keys"))
+	if code != 0 || !strings.Contains(out, "never served") {
+		t.Errorf("explain keys file: code %d\n%s", code, out)
 	}
 }

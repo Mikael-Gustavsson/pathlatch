@@ -30,6 +30,16 @@ const (
 	// HandshakeTimeout bounds how long an unauthenticated client may hold
 	// a connection.
 	HandshakeTimeout = 30 * time.Second
+	// DefaultMaxStartups is the default number of connections that may be
+	// in the handshake (not yet authenticated) at once. Further
+	// connections are closed at once, as with OpenSSH's MaxStartups, so
+	// that unauthenticated clients cannot exhaust file descriptors.
+	DefaultMaxStartups = 64
+	// MaxSessionsPerConn bounds the session channels one connection may
+	// have open at once (OpenSSH's MaxSessions). SFTP needs one.
+	MaxSessionsPerConn = 10
+	// maxAcceptBackoff is the longest pause after a failed Accept.
+	maxAcceptBackoff = time.Second
 )
 
 // Options configure a Server.
@@ -40,6 +50,7 @@ type Options struct {
 	Log         *audit.Logger
 	IdleTimeout time.Duration // 0 disables (tests only)
 	MaxSession  time.Duration // 0 disables (tests only)
+	MaxStartups int           // 0 means DefaultMaxStartups
 }
 
 // Server is a running SSH/SFTP server.
@@ -51,11 +62,23 @@ type Server struct {
 	conns map[*ssh.ServerConn]string // connection -> key fingerprint
 	lis   []net.Listener
 	done  chan struct{}
+	// startups holds one token per connection still in the handshake.
+	startups chan struct{}
+	// dropped counts connections refused because startups was full since
+	// the last log entry about it; lastDropLog is when that entry was
+	// written (unix nanoseconds). Together they keep a flood of refused
+	// connections from flooding the log.
+	dropped     atomic.Int64
+	lastDropLog atomic.Int64
 }
 
 // New creates a server.
 func New(o Options) *Server {
-	s := &Server{opts: o, conns: map[*ssh.ServerConn]string{}, done: make(chan struct{})}
+	if o.MaxStartups <= 0 {
+		o.MaxStartups = DefaultMaxStartups
+	}
+	s := &Server{opts: o, conns: map[*ssh.ServerConn]string{}, done: make(chan struct{}),
+		startups: make(chan struct{}, o.MaxStartups)}
 	s.keys.Store(o.Keys)
 	s.cfg = &ssh.ServerConfig{
 		ServerVersion:     "SSH-2.0-pathlatch",
@@ -72,7 +95,7 @@ func New(o Options) *Server {
 func (s *Server) publicKey(meta ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permissions, error) {
 	k, ok := s.keys.Load().Lookup(pub)
 	if !ok {
-		return nil, errors.New("unknown key")
+		return nil, &unknownKeyError{fingerprint: ssh.FingerprintSHA256(pub)}
 	}
 	// Note: "no-touch-required" is never set, so the SSH library requires
 	// the user-presence (touch) flag on every FIDO2 signature.
@@ -89,7 +112,24 @@ func (s *Server) authLog(meta ssh.ConnMetadata, method string, err error) {
 	s.opts.Log.Log(audit.Event{
 		Event: "auth", Remote: meta.RemoteAddr().String(), Op: method,
 		Result: audit.Denied, Reason: err.Error(),
+		User: meta.User(), Key: offeredKey(err),
 	})
+}
+
+// unknownKeyError is returned for a key that is not in the keys file. It
+// carries the fingerprint so that the audit log can name the key.
+type unknownKeyError struct{ fingerprint string }
+
+func (e *unknownKeyError) Error() string { return "unknown key" }
+
+// offeredKey returns the fingerprint of the key a failed public-key attempt
+// offered.
+func offeredKey(err error) string {
+	var uk *unknownKeyError
+	if errors.As(err, &uk) {
+		return uk.fingerprint
+	}
+	return ""
 }
 
 // SetKeys replaces the accepted keys and closes every open session whose
@@ -122,6 +162,7 @@ func (s *Server) Serve(l net.Listener) error {
 	s.mu.Lock()
 	s.lis = append(s.lis, l)
 	s.mu.Unlock()
+	var backoff time.Duration
 	for {
 		nc, err := l.Accept()
 		if err != nil {
@@ -130,15 +171,51 @@ func (s *Server) Serve(l net.Listener) error {
 				return nil
 			default:
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				time.Sleep(50 * time.Millisecond)
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return err
 			}
-			return err
+			// Anything else, such as EMFILE when file descriptors run
+			// out, is temporary: wait and try again rather than ending
+			// every session (as net/http does).
+			if backoff == 0 {
+				backoff = 5 * time.Millisecond
+			} else {
+				backoff = min(2*backoff, maxAcceptBackoff)
+			}
+			s.opts.Log.Log(audit.Event{Event: "accept", Result: audit.Failed, Error: err.Error(),
+				Reason: fmt.Sprintf("retrying in %s", backoff)})
+			select {
+			case <-s.done:
+				return nil
+			case <-time.After(backoff):
+			}
+			continue
 		}
-		go s.handle(nc)
+		backoff = 0
+		select {
+		case s.startups <- struct{}{}:
+			go s.handle(nc)
+		default:
+			s.refuse(nc)
+		}
 	}
+}
+
+// refuse closes a connection that arrived while MaxStartups handshakes
+// were already in progress. At most one log entry is written per 10
+// seconds, with the number of connections refused since the last one.
+func (s *Server) refuse(nc net.Conn) {
+	remote := nc.RemoteAddr().String()
+	nc.Close()
+	n := s.dropped.Add(1)
+	now := time.Now().UnixNano()
+	last := s.lastDropLog.Load()
+	if now-last < int64(10*time.Second) || !s.lastDropLog.CompareAndSwap(last, now) {
+		return
+	}
+	s.dropped.Add(-n)
+	s.opts.Log.Log(audit.Event{Event: "connect", Remote: remote, Result: audit.Denied,
+		Reason: fmt.Sprintf("too many unauthenticated connections (limit %d); %d refused", cap(s.startups), n)})
 }
 
 // Close stops accepting connections and closes all sessions.
@@ -171,6 +248,7 @@ func (s *Server) handle(nc net.Conn) {
 	ic := &idleConn{Conn: nc, idle: s.opts.IdleTimeout}
 	_ = nc.SetDeadline(time.Now().Add(HandshakeTimeout))
 	sconn, chans, reqs, err := ssh.NewServerConn(ic, s.cfg)
+	<-s.startups // the handshake is over, successful or not
 	if err != nil {
 		s.opts.Log.Log(audit.Event{Event: "connect", Session: sid, Remote: remote, Result: audit.Denied, Reason: err.Error()})
 		nc.Close()
@@ -206,17 +284,27 @@ func (s *Server) handle(nc net.Conn) {
 
 	sess := &sftpfront.Session{ID: sid, Identity: id, Key: fp, Remote: remote, Guard: s.opts.Guard, Log: s.opts.Log}
 	go s.globalRequests(sess, reqs)
+	var open atomic.Int32
 	for nch := range chans {
 		if nch.ChannelType() != "session" {
 			s.reject(sess, "channel:"+nch.ChannelType())
 			nch.Reject(ssh.Prohibited, "only SFTP is available")
 			continue
 		}
+		if open.Load() >= MaxSessionsPerConn {
+			s.reject(sess, "channel:session (limit reached)")
+			nch.Reject(ssh.ResourceShortage, "too many sessions on this connection")
+			continue
+		}
 		ch, creqs, err := nch.Accept()
 		if err != nil {
 			continue
 		}
-		go s.session(sess, ch, creqs)
+		open.Add(1)
+		go func() {
+			defer open.Add(-1)
+			s.session(sess, ch, creqs)
+		}()
 	}
 	sconn.Wait()
 }

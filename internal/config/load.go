@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"syscall"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -81,7 +82,7 @@ func Build(s Settings, keysData, rulesData []byte) (*Config, error) {
 // ed25519 key with mode 0600 if the file does not exist. An existing key
 // file that group or others can read is rejected.
 func LoadOrCreateHostKey(path string) (signer ssh.Signer, created bool, err error) {
-	data, err := os.ReadFile(path)
+	data, err := readHostKey(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		_, priv, gerr := ed25519.GenerateKey(rand.Reader)
 		if gerr != nil {
@@ -111,15 +112,55 @@ func LoadOrCreateHostKey(path string) (signer ssh.Signer, created bool, err erro
 	if err != nil {
 		return nil, false, err
 	}
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, false, err
-	}
-	if fi.Mode().Perm()&0o077 != 0 {
-		return nil, false, fmt.Errorf("host key %s is readable by group or others (mode %v); run chmod 600", path, fi.Mode().Perm())
-	}
 	signer, err = ssh.ParsePrivateKey(data)
 	return signer, false, err
+}
+
+// readHostKey reads an existing host key. It refuses a symlink and checks
+// the mode on the descriptor it reads from, so the file checked is the file
+// read.
+func readHostKey(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("host key %s is a symlink; point host_key_file at the real file", path)
+		}
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("host key %s is not a regular file", path)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("host key %s is readable by group or others (mode %v); run chmod 600", path, fi.Mode().Perm())
+	}
+	return io.ReadAll(f)
+}
+
+// ProtectedPaths returns Pathlatch's own files: the settings, keys and
+// rules files, the host key and the log file, each both as configured and
+// with symlinks resolved. No rule can grant access to them: the host key
+// would let a client impersonate the server, the keys and rules files would
+// let it grant itself access, and the log would let it hide its tracks.
+func ProtectedPaths(s Settings) []string {
+	var out []string
+	for _, p := range []string{s.File, s.KeysFile, s.RulesFile, s.HostKeyFile, s.LogFile} {
+		if p == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		out = append(out, filepath.Clean(p))
+		if real, err := filepath.EvalSymlinks(p); err == nil && real != p {
+			out = append(out, filepath.Clean(real))
+		}
+	}
+	return out
 }
 
 // OpenLogFile opens the audit log file for appending, creating it with mode

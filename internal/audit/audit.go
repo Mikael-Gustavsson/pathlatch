@@ -16,6 +16,7 @@ type Event struct {
 	Event        string `json:"event"`
 	Session      string `json:"session,omitempty"`
 	Remote       string `json:"remote,omitempty"`
+	User         string `json:"user,omitempty"` // SSH user name, logged for failed logins only
 	Identity     string `json:"identity,omitempty"`
 	Key          string `json:"key,omitempty"`
 	Op           string `json:"op,omitempty"`
@@ -36,6 +37,18 @@ const (
 	Failed  = "error"
 	OK      = "ok"
 )
+
+// MaxFieldLen is the longest value written for a client-controlled text
+// field (path, user name, reason, error), in bytes. Longer values are cut
+// and marked, so that one request cannot write megabytes to the log.
+const MaxFieldLen = 1024
+
+func truncate(s string) string {
+	if len(s) <= MaxFieldLen {
+		return s
+	}
+	return s[:MaxFieldLen] + "...[truncated]"
+}
 
 // Logger writes events to one or more writers. It is safe for concurrent use.
 type Logger struct {
@@ -59,6 +72,8 @@ func (l *Logger) Log(e Event) {
 	if e.Time == "" {
 		e.Time = l.now().UTC().Format(time.RFC3339Nano)
 	}
+	e.Path, e.RealPath, e.User = truncate(e.Path), truncate(e.RealPath), truncate(e.User)
+	e.Reason, e.Error = truncate(e.Reason), truncate(e.Error)
 	b, err := json.Marshal(e)
 	if err != nil {
 		return

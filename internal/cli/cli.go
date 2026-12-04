@@ -37,6 +37,9 @@ const DefaultConfigPath = "/etc/pathlatch/pathlatch.conf"
 var (
 	geteuid      = os.Geteuid
 	pollInterval = 5 * time.Second
+	// checkDependencies is replaced in tests: test binaries carry no
+	// module information. sshd's tests check a real build instead.
+	checkDependencies = sshd.CheckDependencies
 )
 
 const usage = `Pathlatch serves selected files over SFTP according to a rules file.
@@ -131,6 +134,11 @@ func printErr(w io.Writer, err error) {
 	fmt.Fprintln(w, "error:", err)
 }
 
+// newPolicy builds the policy for c, with Pathlatch's own files protected.
+func newPolicy(c *config.Config) *policy.Engine {
+	return policy.New(c.Rules).Protect(config.ProtectedPaths(c.Settings)...)
+}
+
 func load(s config.Settings, stderr io.Writer) (*config.Config, bool) {
 	c, err := config.Load(s)
 	if err != nil {
@@ -186,7 +194,7 @@ func check(s config.Settings, id string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "identity %q has no section in %s; it can reach nothing\n", id, c.Rules.File)
 		return 1
 	}
-	g := fsguard.New(policy.New(c.Rules))
+	g := fsguard.New(newPolicy(c))
 	var rows []fsguard.Access
 	if err := g.Walk(id, func(a fsguard.Access) { rows = append(rows, a) }); err != nil {
 		fmt.Fprintln(stderr, "error:", err)
@@ -212,7 +220,7 @@ func explain(s config.Settings, id, p string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 1
 	}
-	ex := fsguard.New(policy.New(c.Rules)).Explain(id, p)
+	ex := fsguard.New(newPolicy(c)).Explain(id, p)
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(tw, "identity:\t%s\n", id)
 	fmt.Fprintf(tw, "path:\t%s\n", ex.Requested)
@@ -265,6 +273,10 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "error: refusing to run as root; run pathlatch as its own unprivileged user")
 		return 1
 	}
+	if err := checkDependencies(); err != nil {
+		fmt.Fprintln(stderr, "error: refusing to start:", err)
+		return 1
+	}
 	c, ok := load(s, stderr)
 	if !ok {
 		fmt.Fprintln(stderr, "not starting: fix the configuration and try again")
@@ -292,7 +304,7 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 		outs = append(outs, lf)
 	}
 	log := audit.New(outs...)
-	guard := fsguard.New(policy.New(c.Rules))
+	guard := fsguard.New(newPolicy(c))
 	srv := sshd.New(sshd.Options{
 		HostKey: signer, Keys: c.Keys, Guard: guard, Log: log,
 		IdleTimeout: s.IdleTimeout, MaxSession: s.MaxSession,
@@ -322,7 +334,7 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 			fmt.Fprintln(stderr, "reload failed; previous configuration kept")
 			return
 		}
-		guard.SetPolicy(policy.New(nc.Rules))
+		guard.SetPolicy(newPolicy(nc))
 		srv.SetKeys(nc.Keys)
 		log.Log(audit.Event{Event: "reload", Result: audit.OK, Reason: why})
 	}

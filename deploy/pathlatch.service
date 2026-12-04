@@ -34,7 +34,18 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Logging goes to stdout, which systemd connects before start, so no new
+# Unix sockets are needed.
+RestrictAddressFamilies=AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+# Files created through SFTP: no access for other local users.
+UMask=0027
+# Bounds on resources (see also MaxStartups in the code).
+LimitNOFILE=4096
+TasksMax=512
 StateDirectory=pathlatch
 StateDirectoryMode=0700
 LogsDirectory=pathlatch

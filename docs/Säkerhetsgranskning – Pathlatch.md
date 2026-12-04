@@ -6,6 +6,31 @@
 
 ---
 
+## Åtgärdsstatus
+
+Granskningen gäller version `0.1.0-poc`. Tabellen visar läget efter den första åtgärdsomgången. Varje åtgärdat fynd har ett regressionstest som misslyckades före rättningen. Testerna listas i README under *Guarantees and their tests*.
+
+| ID | Status | Vad som gjorts |
+| --- | --- | --- |
+| PL-01 | **Åtgärdat** | En saknad sökväg bedöms på den plats där den faktiskt skulle ligga, efter att symlänkarna på vägen har följts. Dinglande symlänkar ger "permission denied". |
+| PL-02 | **Åtgärdat** | Append-filer öppnas med `O_APPEND`, så kärnan placerar varje skrivning sist i filen. |
+| PL-03 | Öppet | Begränsningen är dokumenterad i README. Ingen upptäckt av skiftlägesokänsliga filsystem ännu. |
+| PL-04 | **Åtgärdat** | Sökvägar över 4 096 byte nekas. Matchningen är omskriven utan backtracking och tar O(segment × mönsterdelar). |
+| PL-05 | Delvis | Fel i `Accept` leder till nytt försök med backoff. Högst 64 samtidiga oautentiserade handskakningar och högst 10 sessioner per anslutning. `LimitNOFILE` och `TasksMax` är satta i enheten. Gränser per IP-adress saknas. |
+| PL-06 | Öppet | |
+| PL-07 | Delvis | Inställningsfilen, keys- och rules-filerna, värdnyckeln och loggfilen nekas före alla regler. Värdnyckeln öppnas med `O_NOFOLLOW` och kontrolleras på samma beskrivare. Ägare och rättigheter för konfigurationsfilerna kontrolleras ännu inte. |
+| PL-08 | **Åtgärdat** | Test med en FIDO2-signatur utan touch-flagga (nekas) och med flagga (godkänns). Tjänsten vägrar starta om x/crypto är äldre än v0.52.0. |
+| PL-09 | Öppet | |
+| PL-10 | Dokumenterat | README beskriver nu det faktiska beteendet. |
+| PL-11 | **Åtgärdat** | Nya filer skapas med `0640`, och enheten sätter `UMask=0027`. |
+| PL-12 | Delvis | Tillagt: `SystemCallFilter=@system-service`, `ProtectProc=invisible`, `ProcSubset=pid`, `UMask`, `LimitNOFILE`, `TasksMax`, inget `AF_UNIX`. Kvar: `ProtectSystem=strict`, `InaccessiblePaths=` och kontroll av capabilities. |
+| PL-13 | Delvis | Misslyckade inloggningar loggar nyckelns fingeravtryck och användarnamnet. Klientstyrda fält kapas vid 1 KiB. Hastighetsbegränsning och hashkedja saknas. |
+| PL-14 | Dokumenterat | Begränsningen beskrivs i README. |
+| PL-15 | **Åtgärdat** | `go.sum` är incheckad. Actions är fästa med commit-SHA, govulncheck har en fast version och Dependabot håller dem uppdaterade. Signering och SBOM saknas. |
+| PL-16, PL-17 | Info | |
+
+---
+
 ## 1. Sammanfattning
 
 Pathlatch är en SFTP-server med egen SSH-implementation som ger åtkomst till filer enligt en regelfil. Koden är liten, läsbar och i stort sett välstrukturerad. Den bygger på flera genomtänkta försvarsmekanismer: standardnekande, `deny` vinner alltid, regler matchas mot den upplösta sökvägen, `openat2(RESOLVE_NO_SYMLINKS)` används mot TOCTOU, felmeddelanden till klienten är generiska och tjänsten vägrar köras som root.

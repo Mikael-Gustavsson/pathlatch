@@ -297,6 +297,7 @@ func TestExampleFilesAreValid(t *testing.T) {
 	if err != nil {
 		t.Errorf("examples/pathlatch.conf: %v", err)
 	}
+	s.File = "" // the only field that names the file rather than a setting
 	if s != DefaultSettings() {
 		t.Errorf("example settings differ from the defaults they document:\n%+v\n%+v", s, DefaultSettings())
 	}

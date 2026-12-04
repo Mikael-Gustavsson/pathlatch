@@ -119,50 +119,67 @@ func split(name string) ([]string, bool) {
 
 func hasWildcard(s string) bool { return strings.ContainsAny(s, "*?") }
 
-func matchSegs(pat, name []string) bool {
-	for len(pat) > 0 {
-		if pat[0] == "**" {
-			// Try every possible number of segments for **.
-			for i := 0; i <= len(name); i++ {
-				if matchSegs(pat[1:], name[i:]) {
-					return true
-				}
+// run feeds the segments of name through the pattern and returns the set of
+// pattern positions reachable afterwards: state i means "pat[:i] has
+// matched all of name". It simulates the pattern as a state machine instead
+// of backtracking, so it takes O(len(pat)*len(name)) segment comparisons
+// however many "**" the pattern has.
+func run(pat, name []string) []bool {
+	cur := make([]bool, len(pat)+1)
+	next := make([]bool, len(pat)+1)
+	cur[0] = true
+	closeOver(pat, cur)
+	for _, s := range name {
+		clear(next)
+		alive := false
+		for i, on := range cur[:len(pat)] {
+			if !on {
+				continue
 			}
-			return false
+			if pat[i] == "**" {
+				next[i] = true // ** consumes this segment and may take more
+				alive = true
+			} else if MatchSegment(pat[i], s) {
+				next[i+1] = true
+				alive = true
+			}
 		}
-		if len(name) == 0 || !MatchSegment(pat[0], name[0]) {
-			return false
+		if !alive {
+			clear(next)
+			return next
 		}
-		pat, name = pat[1:], name[1:]
+		closeOver(pat, next)
+		cur, next = next, cur
 	}
-	return len(name) == 0
+	return cur
+}
+
+// closeOver adds the states reachable without consuming a segment: "**"
+// may match zero segments.
+func closeOver(pat []string, states []bool) {
+	for i := range pat {
+		if states[i] && pat[i] == "**" {
+			states[i+1] = true
+		}
+	}
+}
+
+func matchSegs(pat, name []string) bool {
+	return run(pat, name)[len(pat)]
 }
 
 // prefixMatch reports whether dir (as segments) can be extended by at least
-// one more segment into a path matching pat.
+// one more segment into a path matching pat: some state other than the
+// final one is reachable, and every remaining pattern segment can match
+// some name.
 func prefixMatch(pat, dir []string) bool {
-	if len(pat) == 0 {
-		return false
-	}
-	if pat[0] == "**" {
-		if len(pat) == 1 {
-			return true // ** matches anything below
-		}
-		if prefixMatch(pat[1:], dir) {
+	states := run(pat, dir)
+	for _, on := range states[:len(pat)] {
+		if on {
 			return true
 		}
-		if len(dir) > 0 {
-			return prefixMatch(pat, dir[1:])
-		}
-		return false
 	}
-	if len(dir) == 0 {
-		return true
-	}
-	if !MatchSegment(pat[0], dir[0]) {
-		return false
-	}
-	return prefixMatch(pat[1:], dir[1:])
+	return false
 }
 
 // MatchSegment matches one path segment against a segment pattern that may

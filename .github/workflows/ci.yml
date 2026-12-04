@@ -17,8 +17,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -32,7 +32,7 @@ jobs:
           go test ./internal/glob -run '^$' -fuzz FuzzMatchNoPanicNoDotDot -fuzztime 30s
           go test ./internal/glob -run '^$' -fuzz FuzzLiteralMatchesOnlyItself -fuzztime 15s
       - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: build static binaries
         run: |
           for arch in amd64 arm64; do

@@ -120,9 +120,14 @@ an existing file), `write` (read, create, overwrite, truncate), `deny`.
    segment) any number of levels. Nothing else is special.
 5. Rules are matched against the real path after symlinks are followed.
 6. Matching is case-sensitive and byte-exact.
-7. Directories are shown only if they lead to files the identity may use.
-   File names outside the rules are never shown, and a missing file outside
-   the rules looks the same as an existing one ("permission denied").
+7. A directory is shown if some rule could match something below it, even
+   if nothing there matches yet: with `read /home/*/public/**`, a listing of
+   `/home` shows every home directory. Avoid wildcards in directory parts of
+   a rule when directory names are themselves sensitive. File names outside
+   the rules are never shown, and a missing file outside the rules looks the
+   same as an existing one ("permission denied"), also behind symlinks.
+8. Pathlatch's own files (settings, keys, rules, host key, log file) are
+   never served, whatever the rules say.
 
 **Reloading:** Pathlatch rereads the keys and rules files when they change
 (checked every 5 seconds) or on `SIGHUP` (`systemctl reload pathlatch`). If
@@ -195,12 +200,15 @@ valid key, trying to:
 | Threat | Mitigation |
 | --- | --- |
 | Log in without an accepted key | Public-key authentication only; password and keyboard-interactive are not offered |
-| Use a FIDO2 key without touching it | `golang.org/x/crypto` ≥ 0.52.0 enforces the user-presence flag (CVE-2026-39831); Pathlatch never sets `no-touch-required` |
+| Use a FIDO2 key without touching it | `golang.org/x/crypto` ≥ 0.52.0 enforces the user-presence flag (CVE-2026-39831); Pathlatch never sets `no-touch-required`, and refuses to start if built with an older library |
 | Get a shell, run commands, open tunnels | Only the `sftp` subsystem is served; everything else is refused and logged |
 | Escape with `..` or symlinks | Rules are matched against the fully resolved path |
 | Swap a directory for a symlink between check and open | The checked path is opened with `openat2(RESOLVE_NO_SYMLINKS)`; on old kernels the opened descriptor is verified through `/proc/self/fd` |
-| Discover file names | Listings are filtered; missing and forbidden files give the same error |
-| Overwrite an append-only file | Writes must start at the end of the file; truncation is refused |
+| Discover file names | Listings are filtered; missing and forbidden files give the same error, also through symlinks that point outside the rules |
+| Overwrite an append-only file | Append-only files are opened with `O_APPEND`, so the kernel puts every write at the end, even with several writers at once; writes must start at the end of the file; truncation is refused |
+| Read the host key, or edit the keys or rules files, through a broad rule | Pathlatch's own files are denied ahead of every rule |
+| Exhaust the service with connections | At most 64 connections may be in the handshake at once (more are closed at once); at most 10 sessions per connection; a failed `accept` (for example out of file descriptors) is retried instead of stopping the service |
+| Exhaust the CPU with long paths or many `**` | Paths longer than 4,096 bytes are refused; matching takes time proportional to path length times pattern length |
 | Rename, delete, chmod, chown, mkdir, link | Refused in this version |
 | Exploit a broken rules file | Fail closed: errors stop startup, or keep the previous rules on reload |
 | Keep access after revocation | Removing a key ends its open sessions |
@@ -209,7 +217,10 @@ valid key, trying to:
 **Does not protect against:** root on the server; a stolen private key
 without FIDO2 (use FIDO2 keys for write access); rules that grant too much
 (use `check` and `explain`); allowed files that themselves contain personal
-data.
+data; hard links or bind mounts that make a sensitive file appear inside an
+allowed directory (rules apply to paths, not files: keep
+`fs.protected_hardlinks=1` and make sure the `pathlatch` user has no Unix
+access to sensitive files).
 
 ## Guarantees and their tests
 
@@ -220,23 +231,28 @@ Every guarantee above is tested. Run `go test -race ./...`.
 | Default deny, deny wins, strongest grant applies, rules per identity | `internal/policy/policy_test.go` `TestCheck` |
 | `..` and symlink escapes are refused | `internal/fsguard/fsguard_test.go` `TestOpenRead`; `internal/sshd/sshd_test.go` `TestReadAndList` |
 | Symlink swap after the check cannot redirect the open (both kernel paths) | `TestSymlinkSwapAfterCheck`, `TestOpenNoFollowRejectsSymlinkComponents` |
-| No existence oracle outside the rules | `TestNoExistenceOracle` |
+| No existence oracle outside the rules, also through symlinks | `TestNoExistenceOracle`, `TestNoExistenceOracleThroughSymlink` |
 | Listings show only allowed entries | `TestListFiltersEntries`, `TestReadAndList` |
-| Append-only is enforced | `TestAppendOnly`, `internal/sshd` `TestAppend` |
+| Append-only is enforced, also with concurrent writers | `TestAppendOnly`, `TestAppendRaceAcrossHandles`, `internal/sshd` `TestAppend` |
 | Create/overwrite only where `write` is granted; rename, delete, mkdir, symlink, link, chmod, chown refused | `TestOpenWrite`, `internal/sshd` `TestWrite` |
 | Public-key login only | `TestLoginRequiresKnownKey` |
+| FIDO2 keys need touch; the binary has a fixed SSH library | `internal/sshd` `TestFIDO2RequiresTouch`, `TestBuiltBinaryHasSafeCrypto`; `internal/cli` `TestServeChecksDependencies` |
+| Connection and session limits; `accept` errors do not stop the service | `TestMaxStartups`, `TestSessionChannelsLimited`, `TestAcceptErrorDoesNotStopServer` |
+| Pathlatch's own files are never served | `internal/policy` `TestProtectedPathsAlwaysDenied`; `internal/cli` `TestOwnFilesNeverReachable` |
+| New files are not readable by other users | `TestNewFilesNotWorldReadable` |
+| Long paths and many `**` cannot exhaust the CPU | `TestOverlongPathsRefused`; `internal/glob` `TestDoubleStarMatchingIsLinear`, `TestMatcherAgreesWithReference` |
 | SFTP only: exec, shell, pty, other subsystems, forwarding refused | `TestOnlySFTPIsAvailable` |
 | Idle timeout and maximum session length | `TestIdleTimeout`, `TestMaxSession` |
 | Removing a key ends its sessions | `TestRemovedKeyEndsSession` |
 | Invalid configuration: line-numbered errors, no start, old rules kept on reload | `internal/config/config_test.go`; `internal/cli/cli_test.go` `TestValidate`, `TestServeRefusesInvalidConfig`, `TestServeAndReload` |
 | Refuses to run as root | `TestServeRefusesRoot` |
 | Clients get no paths or rule details in errors | `internal/sftpfront` `TestClientErrorHidesDetails`, `TestReadAndList` |
-| Audit log has identity, key, address, path, rule line, bytes; never contents | `internal/audit`, `TestAuditLogFields`, `TestReadAndList` |
+| Audit log has identity, key, address, path, rule line, bytes; never contents; failed logins name the key and user; long fields are cut | `internal/audit`, `TestAuditLogFields`, `TestReadAndList`, `TestFailedLoginLogsKeyAndUser`, `TestLongFieldsTruncated` |
 | Only `fsguard` touches served files (only `fsguard` and `config` touch the filesystem at all) | `internal/archtest` `TestOnlyFsguardTouchesTheFilesystem` |
 | Pattern matching never matches unclean paths; literals match only themselves | `internal/glob` fuzz tests |
 
 Security-critical code (`internal/policy`, `internal/glob`,
-`internal/fsguard`) is about 1,050 lines.
+`internal/fsguard`) is about 1,150 lines.
 
 ## Limitations of this version
 
@@ -247,8 +263,13 @@ Security-critical code (`internal/policy`, `internal/glob`,
   `deploy/pathlatch.service` and a dedicated Unix user.
 - No rename, so editors' "safe save" must be off.
 - No hash-chained audit log yet.
-- Tested end to end with Go's SSH and SFTP clients only; not yet with
-  OpenSSH `sftp`, `sshfs` or graphical clients.
+- Tested end to end with Go's SSH and SFTP clients, and manually with
+  OpenSSH `sftp`; not yet with `sshfs` or graphical clients.
+- Changing the rules does not close files that are already open; removing
+  the key does. Changes are noticed by modification time and size.
+- Directories that live on case-insensitive filesystems (CIFS/SMB, vfat,
+  ext4 with casefold) must not be served: `deny` rules can be bypassed
+  there by changing letter case.
 - No MCP interface (planned as an adapter on the same core).
 - Releases are not yet signed and have no SBOM.
 
