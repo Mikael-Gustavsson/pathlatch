@@ -767,3 +767,57 @@ func TestSecurityKeyRequired(t *testing.T) {
 	}
 	c.Close()
 }
+
+// keepAlive sends an OpenSSH keepalive every interval until stop closes.
+func keepAlive(c *ssh.Client, interval time.Duration, stop chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-time.After(interval):
+			c.SendRequest("keepalive@openssh.com", true, nil)
+		}
+	}
+}
+
+// F-14 (review 2026-12-04): by default keepalives keep a session open; with
+// idle_activity = sftp only SFTP requests do.
+func TestIdleActivity(t *testing.T) {
+	const idle = time.Second
+	for _, sftpOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sftpOnly=%v", sftpOnly), func(t *testing.T) {
+			e := setup(t, 0, 0)
+			e.restart(Options{Log: audit.New(e.log), IdleTimeout: idle, IdleSFTPOnly: sftpOnly})
+			// Keepalives only.
+			c, err := e.dial(ssh.PublicKeys(e.anna))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			stop := make(chan struct{})
+			defer close(stop)
+			go keepAlive(c, idle/5, stop)
+			closed := make(chan struct{})
+			go func() { c.Wait(); close(closed) }()
+			select {
+			case <-closed:
+				if !sftpOnly {
+					t.Error("session with keepalives closed as idle")
+				}
+			case <-time.After(3 * idle):
+				if sftpOnly {
+					t.Error("keepalives kept the session open with idle_activity = sftp")
+				}
+			}
+			// SFTP requests keep it open in both modes.
+			sc, c2 := e.sftp(e.anna)
+			for deadline := time.Now().Add(3 * idle); time.Now().Before(deadline); {
+				if _, err := sc.Stat(e.root + "/public/a.txt"); err != nil {
+					t.Fatalf("SFTP activity did not keep the session open: %v", err)
+				}
+				time.Sleep(idle / 5)
+			}
+			c2.Close()
+		})
+	}
+}

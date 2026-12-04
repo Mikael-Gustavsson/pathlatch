@@ -31,6 +31,9 @@ type Session struct {
 	Remote   string // client address
 	Guard    *fsguard.Guard
 	Log      *audit.Logger
+	// Activity, if set, is called for every SFTP request (for the idle
+	// timeout).
+	Activity func()
 
 	// Rate limit for denied events (see log).
 	mu         sync.Mutex
@@ -143,6 +146,13 @@ func (s *Session) refuseIfLogFailing(ev, op, p string) error {
 	return sftp.ErrSSHFxPermissionDenied
 }
 
+// active records an SFTP request.
+func (s *Session) active() {
+	if s.Activity != nil {
+		s.Activity()
+	}
+}
+
 // Handlers returns the pkg/sftp handlers for this session.
 func (s *Session) Handlers() sftp.Handlers {
 	return sftp.Handlers{FileGet: s, FilePut: s, FileCmd: s, FileList: s}
@@ -204,6 +214,7 @@ func clientError(err error) error {
 
 // Fileread implements sftp.FileReader.
 func (s *Session) Fileread(r *sftp.Request) (io.ReaderAt, error) {
+	s.active()
 	f, res, err := s.Guard.OpenRead(s.Identity, r.Filepath)
 	if err != nil {
 		s.log(s.event("open", "read", r.Filepath, res, err))
@@ -228,6 +239,7 @@ func (s *Session) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
 }
 
 func (s *Session) openWrite(r *sftp.Request) (*trackedFile, error) {
+	s.active()
 	pf := r.Pflags()
 	ran := false
 	w, res, err := s.Guard.OpenWrite(s.Identity, r.Filepath, fsguard.WriteFlags{
@@ -275,6 +287,7 @@ func (t *trackedFile) recheck(ev string, op policy.Op) error {
 }
 
 func (t *trackedFile) ReadAt(p []byte, off int64) (int, error) {
+	t.s.active()
 	if err := t.recheck("read", policy.OpRead); err != nil {
 		return 0, err
 	}
@@ -284,6 +297,7 @@ func (t *trackedFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (t *trackedFile) WriteAt(p []byte, off int64) (int, error) {
+	t.s.active()
 	if t.w == nil {
 		return 0, sftp.ErrSSHFxPermissionDenied
 	}
@@ -325,6 +339,7 @@ func (t *trackedFile) Close() error {
 // Filecmd implements sftp.FileCmder. Only setting the size and the
 // timestamps of a writable file is supported; everything else is refused.
 func (s *Session) Filecmd(r *sftp.Request) error {
+	s.active()
 	switch r.Method {
 	case "Setstat":
 		flags := r.AttrFlags()
@@ -369,6 +384,7 @@ func lower(s string) string {
 
 // Filelist implements sftp.FileLister.
 func (s *Session) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	s.active()
 	switch r.Method {
 	case "List":
 		infos, res, err := s.Guard.List(s.Identity, r.Filepath)

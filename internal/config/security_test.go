@@ -207,3 +207,22 @@ func TestRequireSecurityKeyWarnings(t *testing.T) {
 		t.Errorf("warnings = %q", joined)
 	}
 }
+
+// F-14 (review 2026-12-04): what keeps a session from the idle timeout is
+// a setting; by default any traffic, keepalives included, does.
+func TestIdleActivitySetting(t *testing.T) {
+	if DefaultSettings().IdleSFTPOnly {
+		t.Error("keepalives must count as activity by default")
+	}
+	s, err := ParseSettings("conf", []byte("idle_activity = sftp\n"), "/")
+	if err != nil || !s.IdleSFTPOnly {
+		t.Errorf("idle_activity = sftp: %+v, %v", s.IdleSFTPOnly, err)
+	}
+	s, err = ParseSettings("conf", []byte("idle_activity = traffic\n"), "/")
+	if err != nil || s.IdleSFTPOnly {
+		t.Errorf("idle_activity = traffic: %+v, %v", s.IdleSFTPOnly, err)
+	}
+	if _, err := ParseSettings("conf", []byte("idle_activity = never\n"), "/"); err == nil {
+		t.Error("unknown idle_activity accepted")
+	}
+}

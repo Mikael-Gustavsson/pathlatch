@@ -17,7 +17,11 @@ type Settings struct {
 	HostKeyFile string
 	LogFile     string // empty: log to stdout only
 	IdleTimeout time.Duration
-	MaxSession  time.Duration
+	// IdleSFTPOnly: only SFTP requests count as activity for IdleTimeout
+	// (idle_activity = sftp). By default any traffic does, including the
+	// keepalives that clients send to keep an idle connection open.
+	IdleSFTPOnly bool
+	MaxSession   time.Duration
 }
 
 // DefaultSettings returns secure defaults. The service listens only on the
@@ -39,7 +43,8 @@ const minTimeout = 10 * time.Second
 // paths are resolved against baseDir (normally the settings file's directory).
 //
 // Format: one "key = value" per line, # for comments. Keys: listen,
-// keys_file, rules_file, host_key_file, log_file, idle_timeout, max_session.
+// keys_file, rules_file, host_key_file, log_file, idle_timeout,
+// idle_activity, max_session.
 func ParseSettings(name string, data []byte, baseDir string) (Settings, error) {
 	s := DefaultSettings()
 	s.File = name
@@ -98,6 +103,15 @@ func ParseSettings(name string, data []byte, baseDir string) (Settings, error) {
 			s.LogFile = path()
 		case "idle_timeout":
 			s.IdleTimeout = dur()
+		case "idle_activity":
+			switch v {
+			case "traffic":
+				s.IdleSFTPOnly = false
+			case "sftp":
+				s.IdleSFTPOnly = true
+			default:
+				el.add(lineNo, "idle_activity must be traffic or sftp")
+			}
 		case "max_session":
 			s.MaxSession = dur()
 		default:

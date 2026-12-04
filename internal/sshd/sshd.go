@@ -83,8 +83,11 @@ type Options struct {
 	Guard       *fsguard.Guard
 	Log         *audit.Logger
 	IdleTimeout time.Duration // 0 disables (tests only)
-	MaxSession  time.Duration // 0 disables (tests only)
-	MaxStartups int           // 0 means DefaultMaxStartups
+	// IdleSFTPOnly: only SFTP requests reset IdleTimeout, not other
+	// traffic such as keepalives.
+	IdleSFTPOnly bool
+	MaxSession   time.Duration // 0 disables (tests only)
+	MaxStartups  int           // 0 means DefaultMaxStartups
 
 	// afterHandshake, if set, runs between a successful handshake and the
 	// session's registration (tests only).
@@ -467,7 +470,7 @@ func newSessionID() string {
 func (s *Server) handle(nc net.Conn, host string) {
 	sid := newSessionID()
 	remote := nc.RemoteAddr().String()
-	ic := &idleConn{Conn: nc, idle: s.opts.IdleTimeout}
+	ic := &idleConn{Conn: nc, idle: s.opts.IdleTimeout, sftpOnly: s.opts.IdleSFTPOnly}
 	_ = nc.SetDeadline(time.Now().Add(HandshakeTimeout))
 	sconn, chans, reqs, err := ssh.NewServerConn(ic, s.cfg)
 	<-s.startups // the handshake is over, successful or not
@@ -514,7 +517,8 @@ func (s *Server) handle(nc net.Conn, host string) {
 	s.mu.Unlock()
 	start := time.Now()
 	s.opts.Log.Log(audit.Event{Event: "login", Session: sid, Remote: remote, Identity: id, Key: fp, Result: audit.Allowed})
-	sess := &sftpfront.Session{ID: sid, Identity: id, Key: fp, Remote: remote, Guard: s.opts.Guard, Log: s.opts.Log}
+	sess := &sftpfront.Session{ID: sid, Identity: id, Key: fp, Remote: remote, Guard: s.opts.Guard, Log: s.opts.Log,
+		Activity: ic.activity}
 	var lifetime *time.Timer
 	if s.opts.MaxSession > 0 {
 		lifetime = time.AfterFunc(s.opts.MaxSession, func() {
@@ -621,8 +625,9 @@ func subsystemName(payload []byte) string {
 // direction for the idle duration. It is armed after the handshake.
 type idleConn struct {
 	net.Conn
-	idle  time.Duration
-	armed atomic.Bool
+	idle     time.Duration
+	sftpOnly bool // only activity() resets the timeout, not traffic
+	armed    atomic.Bool
 }
 
 func (c *idleConn) arm() {
@@ -638,12 +643,19 @@ func (c *idleConn) touch() {
 	}
 }
 
+// activity records an SFTP request.
+func (c *idleConn) activity() { c.touch() }
+
 func (c *idleConn) Read(b []byte) (int, error) {
-	c.touch()
+	if !c.sftpOnly {
+		c.touch()
+	}
 	return c.Conn.Read(b)
 }
 
 func (c *idleConn) Write(b []byte) (int, error) {
-	c.touch()
+	if !c.sftpOnly {
+		c.touch()
+	}
 	return c.Conn.Write(b)
 }

@@ -329,7 +329,7 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 	guard := fsguard.New(pol)
 	srv := sshd.New(sshd.Options{
 		HostKey: signer, Keys: c.Keys, Guard: guard, Log: log,
-		IdleTimeout: s.IdleTimeout, MaxSession: s.MaxSession,
+		IdleTimeout: s.IdleTimeout, IdleSFTPOnly: s.IdleSFTPOnly, MaxSession: s.MaxSession,
 	})
 	l, err := net.Listen("tcp", s.Listen)
 	if err != nil {
