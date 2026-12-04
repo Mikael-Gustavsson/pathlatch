@@ -64,6 +64,19 @@ type Rules struct {
 	ByIdentity map[string][]Rule
 	// SectionLine records the line of each identity's section header.
 	SectionLine map[string]int
+	// SecurityKeyLine records, for each identity whose section says
+	// "require security-key", the line that says so.
+	SecurityKeyLine map[string]int
+}
+
+// RequiresSecurityKey reports whether identity id may log in with FIDO2
+// security keys (sk-...) only.
+func (r *Rules) RequiresSecurityKey(id string) bool {
+	if r == nil {
+		return false
+	}
+	_, ok := r.SecurityKeyLine[id]
+	return ok
 }
 
 // ParseRules parses a rules file. name is used in error messages.
@@ -76,11 +89,13 @@ type Rules struct {
 //	write   /srv/data/projects/*.md
 //	append  /srv/data/logs/*.log
 //	deny    /srv/data/projects/internal-*.md
+//	require security-key
 //
-// The path is everything after the permission word, with surrounding
+// "require security-key" lets the identity log in with FIDO2 security
+// keys only. The path is everything after the permission word, with surrounding
 // whitespace removed, so paths may contain spaces.
 func ParseRules(name string, data []byte) (*Rules, error) {
-	r := &Rules{File: name, ByIdentity: map[string][]Rule{}, SectionLine: map[string]int{}}
+	r := &Rules{File: name, ByIdentity: map[string][]Rule{}, SectionLine: map[string]int{}, SecurityKeyLine: map[string]int{}}
 	el := &errList{file: name}
 	current := ""
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -117,6 +132,17 @@ func ParseRules(name string, data []byte) (*Rules, error) {
 		word, rest := line, ""
 		if i := strings.IndexAny(line, " \t"); i >= 0 {
 			word, rest = line[:i], line[i+1:]
+		}
+		if word == "require" {
+			switch {
+			case strings.TrimSpace(rest) != "security-key":
+				el.add(lineNo, "unknown requirement %q (use: require security-key)", strings.TrimSpace(rest))
+			case current == "":
+				el.add(lineNo, "require outside any [identity] section")
+			default:
+				r.SecurityKeyLine[current] = lineNo
+			}
+			continue
 		}
 		perm, ok := ParsePerm(word)
 		if !ok {

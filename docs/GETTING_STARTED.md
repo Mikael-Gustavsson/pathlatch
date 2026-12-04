@@ -48,8 +48,8 @@ start on older kernels. No other dependencies.
 ```sh
 sudo install -m 0755 pathlatch /usr/local/bin/
 sudo useradd --system --home-dir /var/lib/pathlatch --shell /usr/sbin/nologin pathlatch
-sudo install -d -m 0755 /etc/pathlatch
-sudo install -m 0644 examples/pathlatch.conf examples/keys examples/rules /etc/pathlatch/
+sudo install -d -m 0750 -o root -g pathlatch /etc/pathlatch
+sudo install -m 0640 -o root -g pathlatch examples/pathlatch.conf examples/keys examples/rules /etc/pathlatch/
 ```
 
 Give the `pathlatch` user read access to the files it should serve (and
@@ -61,7 +61,8 @@ Pathlatch refuses to start:
 - as root, or with any Linux capability;
 - if the `pathlatch` user, its group or others can write the files in
   `/etc/pathlatch` or the directory itself (the commands above get this
-  right: owned by root, mode 0644/0755);
+  right: owned by root with group `pathlatch`, mode 0640/0750, so that
+  other local users cannot read the keys and rules either);
 - if a rule reaches a case-insensitive filesystem (vfat, exFAT, NTFS,
   SMB, WSL's `/mnt/c`, casefolded ext4 and others), where `deny` rules
   could be bypassed by changing letter case.
@@ -85,14 +86,19 @@ Files with more than one hard link are never served.
    deny    /srv/data/projects/internal-*.md
    ```
 
-   Anything no rule allows is denied, and `deny` always wins.
+   Anything no rule allows is denied, and `deny` always wins. Add a line
+   `require security-key` to the section of every identity that can reach
+   sensitive data, so that only FIDO2 keys (`sk-...`) can log in as it.
+   The README's "Running with sensitive data" lists the rest.
 
-Check the result before starting:
+Check the result before starting. Run the checks as the service account:
+it is the one that can read the configuration, and `check` then lists
+what the service itself can reach, not what root can:
 
 ```sh
-pathlatch validate -config /etc/pathlatch/pathlatch.conf
-pathlatch check    -config /etc/pathlatch/pathlatch.conf anna
-pathlatch explain  -config /etc/pathlatch/pathlatch.conf anna /srv/data/projects/plan.md
+sudo -u pathlatch pathlatch validate -config /etc/pathlatch/pathlatch.conf
+sudo -u pathlatch pathlatch check    -config /etc/pathlatch/pathlatch.conf anna
+sudo -u pathlatch pathlatch explain  -config /etc/pathlatch/pathlatch.conf anna /srv/data/projects/plan.md
 ```
 
 ## 4. Run as a service

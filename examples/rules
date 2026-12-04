@@ -24,11 +24,20 @@
 # WSL's /mnt/c, casefolded ext4, ...). Pathlatch refuses to start if a rule
 # points into one.
 #
+# A line "require security-key" in a section lets that identity log in
+# with FIDO2 security keys (sk-...) only. Use it for every identity that
+# can reach sensitive data.
+#
+# A wildcard in a directory part (/srv/*/public/**) makes the names of all
+# directories it could lead through visible; "pathlatch validate" points
+# such rules out.
+#
 # Under systemd the filesystem is read-only for Pathlatch: list the
 # directories that write and append rules reach in ReadWritePaths= in
 # pathlatch.service (for this file: /srv/data/projects /srv/data/logs).
 
 [anna]
+require security-key
 read    /srv/data/public/**
 write   /srv/data/projects/*.md
 append  /srv/data/logs/*.log

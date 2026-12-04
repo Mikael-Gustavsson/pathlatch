@@ -11,12 +11,14 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/Mikael-Gustavsson/pathlatch/internal/audit"
@@ -551,5 +553,271 @@ func TestTotalConnectionsLimited(t *testing.T) {
 	dialEventually(t, e).Close()
 	for _, c := range clients[1:] {
 		c.Close()
+	}
+}
+
+// F-04 (review 2026-12-04): a key revoked while its login is between the
+// handshake and the session's registration must not keep the session.
+func TestKeyRevokedDuringLoginEndsSession(t *testing.T) {
+	e := setup(t, 0, 0)
+	keys, err := config.ParseKeys("keys", []byte(keyLine("anna-agent", e.agent)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.restart(Options{Log: audit.New(e.log), afterHandshake: func() { e.srv.SetKeys(keys) }})
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+	waitClosed(t, c, 3*time.Second)
+	waitLog(t, e, "session-revoked")
+	if strings.Contains(e.log.String(), `"event":"login"`) {
+		t.Errorf("revoked login logged as a login:\n%s", e.log)
+	}
+}
+
+// F-13 (review 2026-12-04): algorithms known to be weak are never
+// negotiated, whatever the SSH library still implements.
+func TestWeakAlgorithmsRefused(t *testing.T) {
+	e := setup(t, 0, 0)
+	for name, cfg := range map[string]ssh.Config{
+		"SHA-1 key exchange": {KeyExchanges: []string{ssh.InsecureKeyExchangeDH14SHA1}},
+		"SHA-1 MAC":          {Ciphers: []string{ssh.CipherAES128CTR}, MACs: []string{ssh.HMACSHA1}},
+		"truncated SHA-1":    {Ciphers: []string{ssh.CipherAES128CTR}, MACs: []string{ssh.InsecureHMACSHA196}},
+		"CBC cipher":         {Ciphers: []string{ssh.InsecureCipherAES128CBC}},
+		"RC4 cipher":         {Ciphers: []string{ssh.InsecureCipherRC4128}},
+	} {
+		c, err := ssh.Dial("tcp", e.addr, &ssh.ClientConfig{
+			Config: cfg, User: "x", Auth: []ssh.AuthMethod{ssh.PublicKeys(e.anna)},
+			HostKeyCallback: ssh.FixedHostKey(e.hostPub), Timeout: 5 * time.Second,
+		})
+		if err == nil {
+			c.Close()
+			t.Errorf("%s accepted", name)
+		}
+	}
+	// A client with the library's defaults still gets in.
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("default client refused: %v", err)
+	}
+	c.Close()
+}
+
+// F-13: the server offers everything the SSH library implements except
+// the denied algorithms, so stronger algorithms added to the library
+// later are offered without a change here.
+func TestAlgorithmsFollowLibrary(t *testing.T) {
+	got := algorithms()
+	lib := ssh.SupportedAlgorithms()
+	for kind, pair := range map[string][2][]string{
+		"key exchange": {lib.KeyExchanges, got.KeyExchanges},
+		"cipher":       {lib.Ciphers, got.Ciphers},
+		"MAC":          {lib.MACs, got.MACs},
+		"public key":   {lib.PublicKeyAuths, got.PublicKeyAuths},
+	} {
+		for _, a := range pair[0] {
+			if !weakAlgorithm(a) && !slices.Contains(pair[1], a) {
+				t.Errorf("%s %s supported by the library but not offered", kind, a)
+			}
+		}
+		for _, a := range pair[1] {
+			if weakAlgorithm(a) {
+				t.Errorf("weak %s %s offered", kind, a)
+			}
+		}
+		if len(pair[1]) == 0 {
+			t.Errorf("no %s algorithms left", kind)
+		}
+	}
+}
+
+// failingOn fails every write that contains all of parts, as a log that
+// breaks at exactly that entry would.
+type failingOn struct {
+	w     io.Writer
+	parts []string
+}
+
+func (f *failingOn) Write(p []byte) (int, error) {
+	for _, s := range f.parts {
+		if !strings.Contains(string(p), s) {
+			return f.w.Write(p)
+		}
+	}
+	return 0, syscall.ENOSPC
+}
+
+// F-05 (review 2026-12-04): the audit entry for creating, overwriting or
+// truncating a file is written before the change. If it cannot be
+// written, the file is left as it was.
+func TestNoChangeWithoutAuditEntry(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		parts []string
+		do    func(sc *sftp.Client, dir string) error
+	}{
+		{"create", []string{`"op":"write"`, "new.md", `"result":"allowed"`}, func(sc *sftp.Client, dir string) error {
+			f, err := sc.Create(dir + "/new.md")
+			if err == nil {
+				f.Close()
+			}
+			return err
+		}},
+		{"overwrite", []string{`"op":"write"`, "plan.md", `"result":"allowed"`}, func(sc *sftp.Client, dir string) error {
+			f, err := sc.OpenFile(dir+"/plan.md", os.O_WRONLY|os.O_TRUNC)
+			if err == nil {
+				f.Close()
+			}
+			return err
+		}},
+		{"truncate", []string{`"op":"truncate"`, `"result":"allowed"`}, func(sc *sftp.Client, dir string) error {
+			return sc.Truncate(dir+"/plan.md", 0)
+		}},
+		{"set times", []string{`"op":"set-times"`, `"result":"allowed"`}, func(sc *sftp.Client, dir string) error {
+			mt := time.Unix(1_000_000_000, 0)
+			return sc.Chtimes(dir+"/plan.md", mt, mt)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := setup(t, 0, 0)
+			dir := e.root + "/projects"
+			before, err := os.Stat(dir + "/plan.md")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.restart(Options{Log: audit.New(&failingOn{w: e.log, parts: c.parts})})
+			sc, _ := e.sftp(e.anna)
+			if err := c.do(sc, dir); err == nil {
+				t.Error("succeeded without its audit entry")
+			}
+			if _, err := os.Stat(dir + "/new.md"); err == nil {
+				t.Error("file created without an audit entry")
+			}
+			after, _ := os.Stat(dir + "/plan.md")
+			if b, _ := os.ReadFile(dir + "/plan.md"); string(b) != "plan v1" || !after.ModTime().Equal(before.ModTime()) {
+				t.Errorf("plan.md changed without an audit entry (%q, %s)", b, after.ModTime())
+			}
+		})
+	}
+}
+
+// F-09 (review 2026-12-04): one identity cannot take every connection;
+// other identities still get in.
+func TestConnectionsPerIdentityLimited(t *testing.T) {
+	maxPerIdentity = 2
+	defer func() { maxPerIdentity = MaxConnsPerIdentity }()
+	e := setup(t, 0, 0)
+	var clients []*ssh.Client
+	for i := 0; i < 2; i++ {
+		c, err := e.dial(ssh.PublicKeys(e.anna))
+		if err != nil {
+			t.Fatalf("login %d: %v", i+1, err)
+		}
+		defer c.Close()
+		clients = append(clients, c)
+	}
+	// The third login of the same identity is closed once the server knows
+	// who it is.
+	if c, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		defer c.Close()
+		waitClosed(t, c, 3*time.Second)
+	}
+	waitLog(t, e, "too many connections for this identity")
+	agent, err := e.dial(ssh.PublicKeys(e.agent))
+	if err != nil {
+		t.Fatalf("another identity refused: %v", err)
+	}
+	agent.Close()
+	clients[0].Close()
+	dialEventually(t, e).Close()
+}
+
+// F-02 (review 2026-12-04): an identity whose rules say "require
+// security-key" logs in with a FIDO2 key only, and adding the requirement
+// ends its sessions with other keys.
+func TestSecurityKeyRequired(t *testing.T) {
+	sk := newSKSigner(t, 0x01)
+	e := setup(t, 0, 0)
+	keys, err := config.ParseKeys("keys", []byte(keyLine("anna", e.anna)+keyLine("anna", sk)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.SetKeys(keys)
+	_, plain := e.sftp(e.anna)
+
+	rules, err := config.ParseRules("rules", []byte(strings.ReplaceAll(
+		"[anna]\nrequire security-key\nread ROOT/public/**\n", "ROOT", e.root)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.opts.Guard.SetPolicy(policy.New(rules))
+	e.srv.SetKeys(keys) // as a reload does after the new rules
+	waitClosed(t, plain, 3*time.Second)
+
+	if c, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		c.Close()
+		t.Error("software key accepted for an identity that requires a security key")
+	}
+	waitLog(t, e, "requires a security key")
+	c, err := e.dial(ssh.PublicKeys(sk))
+	if err != nil {
+		t.Fatalf("security key refused: %v", err)
+	}
+	c.Close()
+}
+
+// keepAlive sends an OpenSSH keepalive every interval until stop closes.
+func keepAlive(c *ssh.Client, interval time.Duration, stop chan struct{}) {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-time.After(interval):
+			c.SendRequest("keepalive@openssh.com", true, nil)
+		}
+	}
+}
+
+// F-14 (review 2026-12-04): by default keepalives keep a session open; with
+// idle_activity = sftp only SFTP requests do.
+func TestIdleActivity(t *testing.T) {
+	const idle = time.Second
+	for _, sftpOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sftpOnly=%v", sftpOnly), func(t *testing.T) {
+			e := setup(t, 0, 0)
+			e.restart(Options{Log: audit.New(e.log), IdleTimeout: idle, IdleSFTPOnly: sftpOnly})
+			// Keepalives only.
+			c, err := e.dial(ssh.PublicKeys(e.anna))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			stop := make(chan struct{})
+			defer close(stop)
+			go keepAlive(c, idle/5, stop)
+			closed := make(chan struct{})
+			go func() { c.Wait(); close(closed) }()
+			select {
+			case <-closed:
+				if !sftpOnly {
+					t.Error("session with keepalives closed as idle")
+				}
+			case <-time.After(3 * idle):
+				if sftpOnly {
+					t.Error("keepalives kept the session open with idle_activity = sftp")
+				}
+			}
+			// SFTP requests keep it open in both modes.
+			sc, c2 := e.sftp(e.anna)
+			for deadline := time.Now().Add(3 * idle); time.Now().Before(deadline); {
+				if _, err := sc.Stat(e.root + "/public/a.txt"); err != nil {
+					t.Fatalf("SFTP activity did not keep the session open: %v", err)
+				}
+				time.Sleep(idle / 5)
+			}
+			c2.Close()
+		})
 	}
 }

@@ -68,6 +68,12 @@ type Engine struct {
 // New builds an engine over parsed rules.
 func New(r *config.Rules) *Engine { return &Engine{rules: r} }
 
+// RequiresSecurityKey reports whether identity may log in with FIDO2
+// security keys only.
+func (e *Engine) RequiresSecurityKey(identity string) bool {
+	return e.rules.RequiresSecurityKey(identity)
+}
+
 // protectedRule is the decision for a protected path. Line 0 marks it as
 // built in.
 var protectedRule = &config.Rule{Perm: config.PermDeny}

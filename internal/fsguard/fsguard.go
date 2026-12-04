@@ -226,6 +226,15 @@ type Resolved struct {
 	Decision policy.Decision
 }
 
+// AppendOnly reports whether the decision allows writing only at the end
+// of the file.
+func (r Resolved) AppendOnly() bool { return r.Decision.Granted != config.PermWrite }
+
+// Before is called once every check on a change has passed, right before
+// the file is created or changed. An error stops the change: the caller
+// uses it to write the audit entry first, and refuses when it cannot.
+type Before func(Resolved) error
+
 // OpenRead opens a regular file for reading.
 func (g *Guard) OpenRead(id, p string) (*os.File, Resolved, error) {
 	clean, err := cleanChecked(p, "read")
@@ -261,6 +270,9 @@ type WriteFlags struct {
 	Create bool // create if missing
 	Trunc  bool // truncate to zero length
 	Excl   bool // fail if it exists
+	// Before, if set, runs after the checks and before the file is
+	// created or truncated; an error leaves the file untouched.
+	Before Before
 }
 
 // Writer is a file opened for writing through the guard.
@@ -315,11 +327,14 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	}
 	if !exists {
 		flags |= unix.O_CREAT | unix.O_EXCL
+		if err := runBefore(wf.Before, res); err != nil {
+			return nil, res, err
+		}
 	}
-	if wf.Trunc {
-		flags |= unix.O_TRUNC
-	}
-	appendOnly := d.Granted != config.PermWrite
+	// No O_TRUNC: the kernel would empty the file before requireServable
+	// sees that it is, say, a hard link to a file outside the rules. It is
+	// truncated below, once it has passed.
+	appendOnly := res.AppendOnly()
 	if appendOnly {
 		// The kernel places every write at the end of the file, so that
 		// two handles (or another process) appending at the same time can
@@ -333,6 +348,18 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	if err := requireServable(f, need.String()); err != nil {
 		f.Close()
 		return nil, res, err
+	}
+	if exists {
+		if err := runBefore(wf.Before, res); err != nil {
+			f.Close()
+			return nil, res, err
+		}
+	}
+	if wf.Trunc && exists {
+		if err := f.Truncate(0); err != nil {
+			f.Close()
+			return nil, res, readOnlyHint(err)
+		}
 	}
 	if !appendOnly {
 		return &plainWriter{f}, res, nil
@@ -521,25 +548,39 @@ func (g *Guard) List(id, p string) ([]fs.FileInfo, Resolved, error) {
 }
 
 // Truncate changes the size of a file. It needs write permission.
-func (g *Guard) Truncate(id, p string, size int64) (Resolved, error) {
+func (g *Guard) Truncate(id, p string, size int64, before Before) (Resolved, error) {
 	f, res, err := g.openForMeta(id, p, "truncate")
 	if err != nil {
 		return res, err
 	}
 	defer f.Close()
+	if err := runBefore(before, res); err != nil {
+		return res, err
+	}
 	return res, f.Truncate(size)
 }
 
 // SetTimes changes access and modification times. It needs write
 // permission.
-func (g *Guard) SetTimes(id, p string, atime, mtime int64) (Resolved, error) {
+func (g *Guard) SetTimes(id, p string, atime, mtime int64, before Before) (Resolved, error) {
 	f, res, err := g.openForMeta(id, p, "set times")
 	if err != nil {
 		return res, err
 	}
 	defer f.Close()
+	if err := runBefore(before, res); err != nil {
+		return res, err
+	}
 	tv := []unix.Timeval{{Sec: atime}, {Sec: mtime}}
 	return res, unix.Futimes(int(f.Fd()), tv)
+}
+
+// runBefore calls b, if set.
+func runBefore(b Before, res Resolved) error {
+	if b == nil {
+		return nil
+	}
+	return b(res)
 }
 
 func (g *Guard) openForMeta(id, p, op string) (*os.File, Resolved, error) {

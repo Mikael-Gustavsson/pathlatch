@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,6 +47,9 @@ const (
 	MaxUnauthPerIP = 2
 	// MaxConns bounds all connections, authenticated or not.
 	MaxConns = 256
+	// MaxConnsPerIdentity bounds the sessions of one identity, so that one
+	// identity (or one stolen key) cannot take every connection.
+	MaxConnsPerIdentity = 16
 	// MaxBackoff is the longest an address must wait after failed
 	// handshakes; ForgetAfter is how long an address with no connections
 	// is remembered.
@@ -59,6 +64,8 @@ var (
 	// disables the back-off.
 	backoffBase = time.Second
 	maxConns    = MaxConns
+	// maxPerIdentity is MaxConnsPerIdentity; tests lower it.
+	maxPerIdentity = MaxConnsPerIdentity
 )
 
 // addrState is what the server remembers about one client address.
@@ -76,8 +83,15 @@ type Options struct {
 	Guard       *fsguard.Guard
 	Log         *audit.Logger
 	IdleTimeout time.Duration // 0 disables (tests only)
-	MaxSession  time.Duration // 0 disables (tests only)
-	MaxStartups int           // 0 means DefaultMaxStartups
+	// IdleSFTPOnly: only SFTP requests reset IdleTimeout, not other
+	// traffic such as keepalives.
+	IdleSFTPOnly bool
+	MaxSession   time.Duration // 0 disables (tests only)
+	MaxStartups  int           // 0 means DefaultMaxStartups
+
+	// afterHandshake, if set, runs between a successful handshake and the
+	// session's registration (tests only).
+	afterHandshake func()
 }
 
 // Server is a running SSH/SFTP server.
@@ -106,6 +120,48 @@ type Server struct {
 	// Copies of backoffBase and maxConns, taken by New.
 	backoffBase time.Duration
 	maxConns    int
+	maxPerID    int
+}
+
+// weakNames are parts of algorithm names that mark them as weak: SHA-1
+// (key exchange, MACs, "ssh-rsa" signatures), MD5, CBC mode and the RC4
+// and 3DES ciphers.
+var weakNames = []string{"sha1", "md5", "cbc", "arcfour", "rc4", "3des"}
+
+// weakAlgorithm reports whether a is known to be weak: listed as insecure
+// by the SSH library, or named after one of weakNames.
+func weakAlgorithm(a string) bool {
+	in := ssh.InsecureAlgorithms()
+	for _, l := range [][]string{in.KeyExchanges, in.Ciphers, in.MACs, in.HostKeys, in.PublicKeyAuths} {
+		if slices.Contains(l, a) {
+			return true
+		}
+	}
+	lower := strings.ToLower(a)
+	for _, w := range weakNames {
+		if strings.Contains(lower, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// algorithms is what the server negotiates: everything the SSH library
+// implements except the weak algorithms. It is a deny list on purpose:
+// stronger algorithms added to the library are offered without a change
+// here.
+func algorithms() ssh.Algorithms {
+	lib := ssh.SupportedAlgorithms()
+	keep := func(l []string) []string {
+		return slices.DeleteFunc(l, weakAlgorithm)
+	}
+	return ssh.Algorithms{
+		KeyExchanges:   keep(lib.KeyExchanges),
+		Ciphers:        keep(lib.Ciphers),
+		MACs:           keep(lib.MACs),
+		HostKeys:       keep(lib.HostKeys),
+		PublicKeyAuths: keep(lib.PublicKeyAuths),
+	}
 }
 
 // New creates a server.
@@ -115,13 +171,20 @@ func New(o Options) *Server {
 	}
 	s := &Server{opts: o, conns: map[*ssh.ServerConn]string{}, done: make(chan struct{}),
 		startups: make(chan struct{}, o.MaxStartups), addrs: map[string]*addrState{},
-		backoffBase: backoffBase, maxConns: maxConns}
+		backoffBase: backoffBase, maxConns: maxConns, maxPerID: maxPerIdentity}
 	s.keys.Store(o.Keys)
+	algs := algorithms()
 	s.cfg = &ssh.ServerConfig{
-		ServerVersion:     "SSH-2.0-pathlatch",
-		PublicKeyCallback: s.publicKey,
-		AuthLogCallback:   s.authLog,
-		MaxAuthTries:      6,
+		Config: ssh.Config{
+			KeyExchanges: algs.KeyExchanges,
+			Ciphers:      algs.Ciphers,
+			MACs:         algs.MACs,
+		},
+		PublicKeyAuthAlgorithms: algs.PublicKeyAuths,
+		ServerVersion:           "SSH-2.0-pathlatch",
+		PublicKeyCallback:       s.publicKey,
+		AuthLogCallback:         s.authLog,
+		MaxAuthTries:            6,
 		// No PasswordCallback and no KeyboardInteractiveCallback: those
 		// methods are not offered at all.
 	}
@@ -133,6 +196,10 @@ func (s *Server) publicKey(meta ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permi
 	k, ok := s.keys.Load().Lookup(pub)
 	if !ok {
 		return nil, &unknownKeyError{fingerprint: ssh.FingerprintSHA256(pub)}
+	}
+	if !s.keyTypeAllowed(k.Identity, pub) {
+		return nil, &unknownKeyError{fingerprint: ssh.FingerprintSHA256(pub),
+			reason: "identity " + k.Identity + " requires a security key"}
 	}
 	// Note: "no-touch-required" is never set, so the SSH library requires
 	// the user-presence (touch) flag on every FIDO2 signature.
@@ -155,9 +222,20 @@ func (s *Server) authLog(meta ssh.ConnMetadata, method string, err error) {
 
 // unknownKeyError is returned for a key that is not in the keys file. It
 // carries the fingerprint so that the audit log can name the key.
-type unknownKeyError struct{ fingerprint string }
+type unknownKeyError struct{ fingerprint, reason string }
 
-func (e *unknownKeyError) Error() string { return "unknown key" }
+func (e *unknownKeyError) Error() string {
+	if e.reason != "" {
+		return e.reason
+	}
+	return "unknown key"
+}
+
+// keyTypeAllowed reports whether the current rules let identity id log
+// in with pub: an identity that requires a security key needs an sk- key.
+func (s *Server) keyTypeAllowed(id string, pub ssh.PublicKey) bool {
+	return !s.opts.Guard.Policy().RequiresSecurityKey(id) || config.IsSecurityKey(pub)
+}
 
 // offeredKey returns the fingerprint of the key a failed public-key attempt
 // offered.
@@ -177,21 +255,36 @@ func (s *Server) SetKeys(k *config.Keys) {
 	defer s.mu.Unlock()
 	for c, fp := range s.conns {
 		id := c.Permissions.Extensions[extIdentity]
-		still := false
-		for _, e := range k.List {
-			if e.Fingerprint == fp && e.Identity == id {
-				still = true
-				break
-			}
-		}
-		if !still {
+		if !s.accepts(k, fp, id) {
 			s.opts.Log.Log(audit.Event{
 				Event: "session-revoked", Remote: c.RemoteAddr().String(), Identity: id, Key: fp,
-				Result: audit.OK, Reason: "key removed from keys file",
+				Result: audit.OK, Reason: "key removed from keys file, or no longer allowed by the rules",
 			})
 			c.Close()
 		}
 	}
+}
+
+// sessionsLocked counts the open sessions of identity id. s.mu is held.
+func (s *Server) sessionsLocked(id string) int {
+	n := 0
+	for c := range s.conns {
+		if c.Permissions.Extensions[extIdentity] == id {
+			n++
+		}
+	}
+	return n
+}
+
+// accepts reports whether k and the current rules still accept the key
+// fp for identity id.
+func (s *Server) accepts(k *config.Keys, fp, id string) bool {
+	for _, e := range k.List {
+		if e.Fingerprint == fp && e.Identity == id {
+			return s.keyTypeAllowed(id, e.PublicKey)
+		}
+	}
+	return false
 }
 
 // Serve accepts connections on l until Close is called.
@@ -377,7 +470,7 @@ func newSessionID() string {
 func (s *Server) handle(nc net.Conn, host string) {
 	sid := newSessionID()
 	remote := nc.RemoteAddr().String()
-	ic := &idleConn{Conn: nc, idle: s.opts.IdleTimeout}
+	ic := &idleConn{Conn: nc, idle: s.opts.IdleTimeout, sftpOnly: s.opts.IdleSFTPOnly}
 	_ = nc.SetDeadline(time.Now().Add(HandshakeTimeout))
 	sconn, chans, reqs, err := ssh.NewServerConn(ic, s.cfg)
 	<-s.startups // the handshake is over, successful or not
@@ -392,12 +485,40 @@ func (s *Server) handle(nc net.Conn, host string) {
 	ic.arm()
 	id := sconn.Permissions.Extensions[extIdentity]
 	fp := sconn.Permissions.Extensions[extKey]
+	if s.opts.afterHandshake != nil {
+		s.opts.afterHandshake()
+	}
+	// SetKeys stores the new keys before it takes s.mu to close the
+	// sessions they no longer accept. Checking again under s.mu, after
+	// the handshake checked the old keys, closes the gap between the two:
+	// either SetKeys sees this session, or this check sees the new keys.
 	s.mu.Lock()
+	if !s.accepts(s.keys.Load(), fp, id) {
+		s.mu.Unlock()
+		s.connClosed()
+		s.opts.Log.Log(audit.Event{
+			Event: "session-revoked", Session: sid, Remote: remote, Identity: id, Key: fp,
+			Result: audit.OK, Reason: "key removed from keys file during login",
+		})
+		sconn.Close()
+		return
+	}
+	if n := s.sessionsLocked(id); n >= s.maxPerID {
+		s.mu.Unlock()
+		s.connClosed()
+		s.opts.Log.Log(audit.Event{
+			Event: "connect", Session: sid, Remote: remote, Identity: id, Key: fp, Result: audit.Denied,
+			Reason: fmt.Sprintf("too many connections for this identity (limit %d)", s.maxPerID),
+		})
+		sconn.Close()
+		return
+	}
 	s.conns[sconn] = fp
 	s.mu.Unlock()
 	start := time.Now()
 	s.opts.Log.Log(audit.Event{Event: "login", Session: sid, Remote: remote, Identity: id, Key: fp, Result: audit.Allowed})
-	sess := &sftpfront.Session{ID: sid, Identity: id, Key: fp, Remote: remote, Guard: s.opts.Guard, Log: s.opts.Log}
+	sess := &sftpfront.Session{ID: sid, Identity: id, Key: fp, Remote: remote, Guard: s.opts.Guard, Log: s.opts.Log,
+		Activity: ic.activity}
 	var lifetime *time.Timer
 	if s.opts.MaxSession > 0 {
 		lifetime = time.AfterFunc(s.opts.MaxSession, func() {
@@ -504,8 +625,9 @@ func subsystemName(payload []byte) string {
 // direction for the idle duration. It is armed after the handshake.
 type idleConn struct {
 	net.Conn
-	idle  time.Duration
-	armed atomic.Bool
+	idle     time.Duration
+	sftpOnly bool // only activity() resets the timeout, not traffic
+	armed    atomic.Bool
 }
 
 func (c *idleConn) arm() {
@@ -521,12 +643,19 @@ func (c *idleConn) touch() {
 	}
 }
 
+// activity records an SFTP request.
+func (c *idleConn) activity() { c.touch() }
+
 func (c *idleConn) Read(b []byte) (int, error) {
-	c.touch()
+	if !c.sftpOnly {
+		c.touch()
+	}
 	return c.Conn.Read(b)
 }
 
 func (c *idleConn) Write(b []byte) (int, error) {
-	c.touch()
+	if !c.sftpOnly {
+		c.touch()
+	}
 	return c.Conn.Write(b)
 }

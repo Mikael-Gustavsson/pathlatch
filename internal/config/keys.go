@@ -181,6 +181,11 @@ func looksLikeKeyType(tok string) bool {
 		strings.HasPrefix(tok, "sk-") || strings.HasPrefix(tok, "rsa-")
 }
 
+// IsSecurityKey reports whether pub is a FIDO2 security key (sk-...).
+func IsSecurityKey(pub ssh.PublicKey) bool {
+	return strings.HasPrefix(pub.Type(), "sk-")
+}
+
 func checkKeyType(pub ssh.PublicKey) string {
 	t := pub.Type()
 	if !allowedKeyTypes[t] {

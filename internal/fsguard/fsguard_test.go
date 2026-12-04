@@ -274,10 +274,10 @@ func TestAppendOnly(t *testing.T) {
 		t.Errorf("app.log = %q", b)
 	}
 	// Truncation and time changes need write permission.
-	if _, err := g.Truncate("anna", root+"/logs/app.log", 0); !errors.Is(err, fs.ErrPermission) {
+	if _, err := g.Truncate("anna", root+"/logs/app.log", 0, nil); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("truncate append file: %v", err)
 	}
-	if _, err := g.SetTimes("anna", root+"/logs/app.log", 0, 0); !errors.Is(err, fs.ErrPermission) {
+	if _, err := g.SetTimes("anna", root+"/logs/app.log", 0, 0, nil); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("set times on append file: %v", err)
 	}
 }
@@ -285,20 +285,20 @@ func TestAppendOnly(t *testing.T) {
 func TestTruncateAndTimes(t *testing.T) {
 	root := tree(t)
 	g := guardFor(t, root)
-	if _, err := g.Truncate("anna", root+"/projects/plan.md", 2); err != nil {
+	if _, err := g.Truncate("anna", root+"/projects/plan.md", 2, nil); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(root + "/projects/plan.md"); string(b) != "pl" {
 		t.Errorf("after truncate: %q", b)
 	}
-	if _, err := g.SetTimes("anna", root+"/projects/plan.md", 1000, 2000); err != nil {
+	if _, err := g.SetTimes("anna", root+"/projects/plan.md", 1000, 2000, nil); err != nil {
 		t.Fatal(err)
 	}
 	fi, _ := os.Stat(root + "/projects/plan.md")
 	if fi.ModTime().Unix() != 2000 {
 		t.Errorf("mtime = %d", fi.ModTime().Unix())
 	}
-	if _, err := g.Truncate("anna", root+"/public/a.txt", 0); !errors.Is(err, fs.ErrPermission) {
+	if _, err := g.Truncate("anna", root+"/public/a.txt", 0, nil); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("truncate read-only file: %v", err)
 	}
 }

@@ -173,3 +173,56 @@ func TestCheckPermissions(t *testing.T) {
 		t.Errorf("built-in settings: %v", err)
 	}
 }
+
+// F-02 (review 2026-12-04): an identity can require FIDO2 security keys.
+func TestRequireSecurityKey(t *testing.T) {
+	r, err := ParseRules("rules", []byte("[anna]\nrequire security-key\nread /data/**\n[bertil]\nread /data/**\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.RequiresSecurityKey("anna") || r.RequiresSecurityKey("bertil") {
+		t.Errorf("anna requires %v, bertil requires %v", r.RequiresSecurityKey("anna"), r.RequiresSecurityKey("bertil"))
+	}
+	for _, bad := range []string{
+		"[anna]\nrequire password\n",
+		"[anna]\nrequire\n",
+		"require security-key\n[anna]\n",
+	} {
+		if _, err := ParseRules("rules", []byte(bad)); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+// F-02: validate points out keys an identity that requires a security
+// key can no longer use.
+func TestRequireSecurityKeyWarnings(t *testing.T) {
+	c, err := Build(DefaultSettings(), []byte("anna "+ed25519Line(t)+"\n"),
+		[]byte("[anna]\nrequire security-key\nread /srv/a\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(c.Warnings, "\n")
+	if !strings.Contains(joined, "requires a security key") || !strings.Contains(joined, "no security key") {
+		t.Errorf("warnings = %q", joined)
+	}
+}
+
+// F-14 (review 2026-12-04): what keeps a session from the idle timeout is
+// a setting; by default any traffic, keepalives included, does.
+func TestIdleActivitySetting(t *testing.T) {
+	if DefaultSettings().IdleSFTPOnly {
+		t.Error("keepalives must count as activity by default")
+	}
+	s, err := ParseSettings("conf", []byte("idle_activity = sftp\n"), "/")
+	if err != nil || !s.IdleSFTPOnly {
+		t.Errorf("idle_activity = sftp: %+v, %v", s.IdleSFTPOnly, err)
+	}
+	s, err = ParseSettings("conf", []byte("idle_activity = traffic\n"), "/")
+	if err != nil || s.IdleSFTPOnly {
+		t.Errorf("idle_activity = traffic: %+v, %v", s.IdleSFTPOnly, err)
+	}
+	if _, err := ParseSettings("conf", []byte("idle_activity = never\n"), "/"); err == nil {
+		t.Error("unknown idle_activity accepted")
+	}
+}
