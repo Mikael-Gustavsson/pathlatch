@@ -15,8 +15,13 @@ a public issue. Include the version (`pathlatch version`), your rules file
 
 In scope: anything that lets a client read, list, create or change a file
 that the rules do not allow, run commands, open tunnels, log in without an
-accepted key, bypass the FIDO2 touch requirement, or keep a session after
-its key was removed.
+accepted key, bypass the FIDO2 touch requirement, keep a session or an open
+file after its key or rule was removed, act without an audit log entry, or
+make Pathlatch serve a case-insensitive filesystem or a file with several
+hard links.
 
-Out of scope: attacks that need root on the server, and rules files that
-grant more than intended (use `pathlatch check` and `pathlatch explain`).
+Out of scope: attacks that need root on the server; rules files that
+grant more than intended (use `pathlatch check` and `pathlatch explain`);
+and the case-insensitive filesystems the README lists as undetectable
+(ZFS with `casesensitivity=insensitive`, case-insensitive JFS, FUSE over a
+case-insensitive filesystem).

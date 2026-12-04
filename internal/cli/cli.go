@@ -40,6 +40,14 @@ var (
 	// checkDependencies is replaced in tests: test binaries carry no
 	// module information. sshd's tests check a real build instead.
 	checkDependencies = sshd.CheckDependencies
+	checkKernel       = fsguard.CheckKernel
+	checkCapabilities = fsguard.CheckCapabilities
+	// checkCaseSensitive is replaced in tests, which cannot mount a
+	// case-insensitive filesystem.
+	checkCaseSensitive = fsguard.CheckCaseSensitive
+	// checkPermissions is replaced in tests, whose files belong to the
+	// user running them.
+	checkPermissions = config.CheckPermissions
 )
 
 const usage = `Pathlatch serves selected files over SFTP according to a rules file.
@@ -136,7 +144,8 @@ func printErr(w io.Writer, err error) {
 
 // newPolicy builds the policy for c, with Pathlatch's own files protected.
 func newPolicy(c *config.Config) *policy.Engine {
-	return policy.New(c.Rules).Protect(config.ProtectedPaths(c.Settings)...)
+	return policy.New(c.Rules).Protect(config.ProtectedPaths(c.Settings)...).
+		ProtectDirs(config.ProtectedDirs(c.Settings)...)
 }
 
 func load(s config.Settings, stderr io.Writer) (*config.Config, bool) {
@@ -273,9 +282,11 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "error: refusing to run as root; run pathlatch as its own unprivileged user")
 		return 1
 	}
-	if err := checkDependencies(); err != nil {
-		fmt.Fprintln(stderr, "error: refusing to start:", err)
-		return 1
+	for _, check := range []func() error{checkDependencies, checkKernel, checkCapabilities} {
+		if err := check(); err != nil {
+			fmt.Fprintln(stderr, "error: refusing to start:", err)
+			return 1
+		}
 	}
 	c, ok := load(s, stderr)
 	if !ok {
@@ -284,6 +295,11 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 	}
 	for _, w := range append(c.Warnings, ruleWarnings(c)...) {
 		fmt.Fprintln(stderr, "warning:", w)
+	}
+	if err := checkPermissions(s); err != nil {
+		printErr(stderr, err)
+		fmt.Fprintln(stderr, "not starting: the configuration must not be writable by pathlatch, its group or others")
+		return 1
 	}
 	signer, created, err := config.LoadOrCreateHostKey(s.HostKeyFile)
 	if err != nil {
@@ -304,7 +320,13 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 		outs = append(outs, lf)
 	}
 	log := audit.New(outs...)
-	guard := fsguard.New(newPolicy(c))
+	pol := newPolicy(c)
+	if err := checkCaseSensitive(pol); err != nil {
+		printErr(stderr, err)
+		fmt.Fprintln(stderr, "not starting: rules must not reach a case-insensitive filesystem")
+		return 1
+	}
+	guard := fsguard.New(pol)
 	srv := sshd.New(sshd.Options{
 		HostKey: signer, Keys: c.Keys, Guard: guard, Log: log,
 		IdleTimeout: s.IdleTimeout, MaxSession: s.MaxSession,
@@ -318,8 +340,18 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 	fmt.Fprintf(stderr, "pathlatch %s listening on %s, host key %s\n", Version, l.Addr(), fp)
 	log.Log(audit.Event{Event: "start", Result: audit.OK, Reason: fmt.Sprintf("listening on %s, host key %s", l.Addr(), fp)})
 
+	keys := c.Keys
 	reload := func(why string) {
-		nc, err := config.Load(s)
+		err := checkPermissions(s)
+		var nc *config.Config
+		if err == nil {
+			nc, err = config.Load(s)
+		}
+		var np *policy.Engine
+		if err == nil {
+			np = newPolicy(nc)
+			err = checkCaseSensitive(np)
+		}
 		if err != nil {
 			var msgs []string
 			if j, ok := err.(interface{ Unwrap() []error }); ok {
@@ -332,10 +364,21 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 			log.Log(audit.Event{Event: "reload", Result: audit.Failed, Reason: why + "; previous configuration kept", Error: strings.Join(msgs, "; ")})
 			printErr(stderr, err)
 			fmt.Fprintln(stderr, "reload failed; previous configuration kept")
+			// Taking a key away must not wait for the rest of the file to
+			// be fixed: revoke every key its valid lines no longer list.
+			kept := keys.Intersect(config.LoadValidKeys(s.KeysFile))
+			if n := len(keys.List) - len(kept.List); n > 0 {
+				keys = kept
+				srv.SetKeys(keys)
+				log.Log(audit.Event{Event: "keys-revoked", Result: audit.OK,
+					Reason: fmt.Sprintf("%d keys no longer in the keys file revoked despite the errors; no keys added", n)})
+				fmt.Fprintf(stderr, "%d removed keys revoked anyway\n", n)
+			}
 			return
 		}
-		guard.SetPolicy(newPolicy(nc))
-		srv.SetKeys(nc.Keys)
+		guard.SetPolicy(np)
+		keys = nc.Keys
+		srv.SetKeys(keys)
 		log.Log(audit.Event{Event: "reload", Result: audit.OK, Reason: why})
 	}
 

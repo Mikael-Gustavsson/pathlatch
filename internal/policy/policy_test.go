@@ -172,3 +172,27 @@ func TestProtectedPathsAlwaysDenied(t *testing.T) {
 		t.Errorf("Protect changed the original engine: %+v", d)
 	}
 }
+
+// PL-07: a protected directory is denied as a whole, including files
+// created in it later, and is not shown.
+func TestProtectedDirsAlwaysDenied(t *testing.T) {
+	r, err := config.ParseRules("rules", []byte("[admin]\nwrite /**\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := New(r).ProtectDirs("/etc/pathlatch")
+	for _, p := range []string{"/etc/pathlatch/keys", "/etc/pathlatch/new/file", "/etc/pathlatch"} {
+		if d := e.Check("admin", p, OpRead); d.Allowed || !strings.Contains(d.Reason, "never served") {
+			t.Errorf("read %s: %+v", p, d)
+		}
+	}
+	if e.DirVisible("admin", "/etc/pathlatch") || e.DirVisible("admin", "/etc/pathlatch/sub") {
+		t.Error("protected directory shown")
+	}
+	if d := e.Check("admin", "/etc/pathlatch2/x", OpRead); !d.Allowed {
+		t.Errorf("sibling directory refused: %+v", d)
+	}
+	if !e.DirVisible("admin", "/etc") {
+		t.Error("parent of a protected directory hidden")
+	}
+}

@@ -66,6 +66,37 @@ func (k *Keys) HasIdentity(id string) bool { return k != nil && k.idSet[id] }
 //	anna                            ssh-ed25519 AAAA... anna@laptop
 //	bertil       verify-required    sk-ssh-ed25519@openssh.com AAAA...
 func ParseKeys(name string, data []byte) (*Keys, error) {
+	ks, err := parseKeys(name, data)
+	if err != nil {
+		return nil, err
+	}
+	return ks, nil
+}
+
+// ValidKeys returns the keys on the lines of a keys file that have no
+// errors, ignoring the others. It is used only to take keys away: when an
+// edited keys file has errors, keys missing from its valid lines are
+// revoked at once, while nothing it adds is accepted until it is fixed.
+func ValidKeys(name string, data []byte) *Keys {
+	ks, _ := parseKeys(name, data)
+	return ks
+}
+
+// Intersect returns the keys of k that other also lists for the same
+// identity.
+func (k *Keys) Intersect(other *Keys) *Keys {
+	out := &Keys{File: k.File, byFP: map[string]int{}, idSet: map[string]bool{}}
+	for _, e := range k.List {
+		if o, ok := other.Lookup(e.PublicKey); ok && o.Identity == e.Identity {
+			out.byFP[e.Fingerprint] = len(out.List)
+			out.idSet[e.Identity] = true
+			out.List = append(out.List, e)
+		}
+	}
+	return out
+}
+
+func parseKeys(name string, data []byte) (*Keys, error) {
 	ks := &Keys{File: name, byFP: map[string]int{}, idSet: map[string]bool{}}
 	el := &errList{file: name}
 	sc := bufio.NewScanner(bytes.NewReader(data))
@@ -142,10 +173,7 @@ func ParseKeys(name string, data []byte) (*Keys, error) {
 	if err := sc.Err(); err != nil {
 		el.add(lineNo+1, "read error: %v", err)
 	}
-	if err := el.err(); err != nil {
-		return nil, err
-	}
-	return ks, nil
+	return ks, el.err()
 }
 
 func looksLikeKeyType(tok string) bool {
