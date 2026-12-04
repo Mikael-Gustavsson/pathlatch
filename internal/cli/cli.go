@@ -171,6 +171,10 @@ func ruleWarnings(c *config.Config) []string {
 				out = append(out, fmt.Sprintf("%s:%d: [%s] %s %s matches nothing: %s does not exist",
 					c.Rules.File, r.Line, id, r.Perm, r.Pattern, p))
 			}
+			if r.Perm != config.PermDeny && r.Pattern.WildcardDir() {
+				out = append(out, fmt.Sprintf("%s:%d: [%s] %s %s: every directory name under %s that the wildcard could match is visible to %s, also where nothing below is allowed (wildcard in a directory part)",
+					c.Rules.File, r.Line, id, r.Perm, r.Pattern, r.Pattern.StaticPrefix(), id))
+			}
 		}
 	}
 	return out
@@ -194,11 +198,20 @@ func validate(s config.Settings, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// warnIfRoot says that check and explain show what the user running them
+// can reach, which for root is more than the service account can.
+func warnIfRoot(stderr io.Writer) {
+	if geteuid() == 0 {
+		fmt.Fprintln(stderr, "warning: running as root, so this shows what root can reach; run it as the service account (sudo -u pathlatch ...) to see what the service can reach")
+	}
+}
+
 func check(s config.Settings, id string, stdout, stderr io.Writer) int {
 	c, ok := load(s, stderr)
 	if !ok {
 		return 1
 	}
+	warnIfRoot(stderr)
 	if _, has := c.Rules.ByIdentity[id]; !has {
 		fmt.Fprintf(stderr, "identity %q has no section in %s; it can reach nothing\n", id, c.Rules.File)
 		return 1
@@ -229,6 +242,7 @@ func explain(s config.Settings, id, p string, stdout, stderr io.Writer) int {
 	if !ok {
 		return 1
 	}
+	warnIfRoot(stderr)
 	ex := fsguard.New(newPolicy(c)).Explain(id, p)
 	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintf(tw, "identity:\t%s\n", id)

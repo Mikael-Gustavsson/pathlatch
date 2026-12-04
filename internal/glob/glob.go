@@ -56,6 +56,19 @@ func Compile(p string) (*Pattern, error) {
 // String returns the pattern as written.
 func (p *Pattern) String() string { return p.raw }
 
+// WildcardDir reports whether a directory part of the pattern (any
+// segment but the last) has a wildcard, as in /data/*/public/** or
+// /a/**/x.md. Such a rule makes the names of every directory it could lead
+// through visible, also where nothing below matches.
+func (p *Pattern) WildcardDir() bool {
+	for _, s := range p.segs[:len(p.segs)-1] {
+		if hasWildcard(s) {
+			return true
+		}
+	}
+	return false
+}
+
 // StaticPrefix returns the longest leading directory of the pattern that
 // contains no wildcards, for example "/srv/data" for "/srv/data/*.md".
 // For a pattern without wildcards it returns the pattern itself.

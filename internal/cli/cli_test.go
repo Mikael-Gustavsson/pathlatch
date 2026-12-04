@@ -530,3 +530,36 @@ func TestKeyRemovalAppliesDespiteErrors(t *testing.T) {
 		}
 	}
 }
+
+// F-16 (review 2026-12-04): check and explain list what the user running
+// them can reach; run as root, they say so.
+func TestCheckWarnsAsRoot(t *testing.T) {
+	f := newFixture(t)
+	t.Cleanup(func() { geteuid = os.Geteuid })
+	for _, args := range [][]string{{"check", "anna"}, {"explain", "anna", f.data + "/public/a.txt"}} {
+		geteuid = func() int { return 0 }
+		_, _, errs := f.run(args...)
+		if !strings.Contains(errs, "running as root") {
+			t.Errorf("%s as root without a warning: %q", args[0], errs)
+		}
+		geteuid = func() int { return 1000 }
+		_, _, errs = f.run(args...)
+		if strings.Contains(errs, "running as root") {
+			t.Errorf("%s warns when not root: %q", args[0], errs)
+		}
+	}
+}
+
+// F-08 (review 2026-12-04): validate points out rules that make directory
+// names visible through a wildcard in a directory part.
+func TestValidateWarnsWildcardDirectories(t *testing.T) {
+	f := newFixture(t)
+	f.writeRules(t, "[anna]\nread DATA/*/a.txt\nread DATA/public/**\n")
+	_, out, _ := f.run("validate")
+	if !strings.Contains(out, "DATA/*/a.txt"[len("DATA"):]) || !strings.Contains(out, "directory name under") {
+		t.Errorf("no warning for a wildcard directory:\n%s", out)
+	}
+	if strings.Contains(out, "public/**: every") {
+		t.Errorf("warning for a rule without a wildcard directory:\n%s", out)
+	}
+}

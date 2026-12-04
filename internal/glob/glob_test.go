@@ -179,3 +179,29 @@ func FuzzMatchNoPanicNoDotDot(f *testing.F) {
 		_ = p.CouldMatchBelow(name)
 	})
 }
+
+// F-08 (review 2026-12-04): a wildcard in a directory part makes directory
+// names visible that may lead to nothing allowed.
+func TestWildcardDir(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/data/*/public/**":   true,
+		"/a/**/x.md":          true,
+		"/a/p?/x.md":          true,
+		"/srv/data/public/**": false,
+		"/a/*.md":             false,
+		"/a/b/c.md":           false,
+	} {
+		if got := MustCompile(t, p).WildcardDir(); got != want {
+			t.Errorf("%s: WildcardDir = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func MustCompile(t *testing.T, p string) *Pattern {
+	t.Helper()
+	pat, err := Compile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pat
+}
