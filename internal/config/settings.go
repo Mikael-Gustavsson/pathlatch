@@ -10,6 +10,7 @@ import (
 
 // Settings are the operational settings from the optional settings file.
 type Settings struct {
+	File        string // the settings file itself; empty for built-in defaults
 	Listen      string
 	KeysFile    string
 	RulesFile   string
@@ -41,6 +42,7 @@ const minTimeout = 10 * time.Second
 // keys_file, rules_file, host_key_file, log_file, idle_timeout, max_session.
 func ParseSettings(name string, data []byte, baseDir string) (Settings, error) {
 	s := DefaultSettings()
+	s.File = name
 	el := &errList{file: name}
 	seen := map[string]int{}
 	sc := bufio.NewScanner(bytes.NewReader(data))

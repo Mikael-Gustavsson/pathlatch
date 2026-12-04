@@ -150,3 +150,25 @@ func TestNilEngineDeniesEverything(t *testing.T) {
 		t.Error("nil engine allowed access")
 	}
 }
+
+// PL-07: Pathlatch's own files are never served, whatever the rules say.
+func TestProtectedPathsAlwaysDenied(t *testing.T) {
+	r, err := config.ParseRules("rules", []byte("[admin]\nwrite /**\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := New(r).Protect("/etc/pathlatch/keys", "/var/lib/pathlatch/host_ed25519_key")
+	for _, p := range []string{"/etc/pathlatch/keys", "/var/lib/pathlatch/host_ed25519_key"} {
+		for _, op := range []Op{OpRead, OpAppend, OpWrite} {
+			if d := e.Check("admin", p, op); d.Allowed || !strings.Contains(d.Reason, "never served") {
+				t.Errorf("%s %s: %+v", op, p, d)
+			}
+		}
+	}
+	if d := e.Check("admin", "/etc/pathlatch/other", OpWrite); !d.Allowed {
+		t.Errorf("unprotected file refused: %+v", d)
+	}
+	if d := New(r).Check("admin", "/etc/pathlatch/keys", OpRead); !d.Allowed {
+		t.Errorf("Protect changed the original engine: %+v", d)
+	}
+}

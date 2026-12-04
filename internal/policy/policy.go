@@ -60,11 +60,30 @@ type Decision struct {
 // Engine evaluates rules. It is safe for concurrent use and immutable;
 // reloading the configuration means building a new Engine.
 type Engine struct {
-	rules *config.Rules
+	rules     *config.Rules
+	protected map[string]bool
 }
 
 // New builds an engine over parsed rules.
 func New(r *config.Rules) *Engine { return &Engine{rules: r} }
+
+// protectedRule is the decision for a protected path. Line 0 marks it as
+// built in.
+var protectedRule = &config.Rule{Perm: config.PermDeny}
+
+// Protect returns an engine that denies every identity every access to the
+// given clean absolute paths, ahead of all rules. It is used for
+// Pathlatch's own files (config.ProtectedPaths).
+func (e *Engine) Protect(paths ...string) *Engine {
+	n := &Engine{rules: e.rules, protected: map[string]bool{}}
+	for p := range e.protected {
+		n.protected[p] = true
+	}
+	for _, p := range paths {
+		n.protected[p] = true
+	}
+	return n
+}
 
 // Effective returns the permission the identity has on path, and the rule
 // that grants or denies it. Semantics:
@@ -75,6 +94,9 @@ func New(r *config.Rules) *Engine { return &Engine{rules: r} }
 func (e *Engine) Effective(identity, path string) (config.Perm, *config.Rule) {
 	if e == nil || e.rules == nil {
 		return config.PermNone, nil
+	}
+	if e.protected[path] {
+		return config.PermDeny, protectedRule
 	}
 	best := config.PermNone
 	var bestRule *config.Rule
@@ -99,6 +121,8 @@ func (e *Engine) Check(identity, path string, op Op) Decision {
 	granted, rule := e.Effective(identity, path)
 	d := Decision{Granted: granted, Rule: rule}
 	switch {
+	case rule == protectedRule:
+		d.Reason = "Pathlatch's own configuration, host key or log file: never served"
 	case granted == config.PermDeny:
 		d.Reason = fmt.Sprintf("denied by deny rule on line %d (%s)", rule.Line, rule.Pattern)
 	case granted == config.PermNone:
