@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -112,6 +114,47 @@ type Server struct {
 	maxConns    int
 }
 
+// weakNames are parts of algorithm names that mark them as weak: SHA-1
+// (key exchange, MACs, "ssh-rsa" signatures), MD5, CBC mode and the RC4
+// and 3DES ciphers.
+var weakNames = []string{"sha1", "md5", "cbc", "arcfour", "rc4", "3des"}
+
+// weakAlgorithm reports whether a is known to be weak: listed as insecure
+// by the SSH library, or named after one of weakNames.
+func weakAlgorithm(a string) bool {
+	in := ssh.InsecureAlgorithms()
+	for _, l := range [][]string{in.KeyExchanges, in.Ciphers, in.MACs, in.HostKeys, in.PublicKeyAuths} {
+		if slices.Contains(l, a) {
+			return true
+		}
+	}
+	lower := strings.ToLower(a)
+	for _, w := range weakNames {
+		if strings.Contains(lower, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// algorithms is what the server negotiates: everything the SSH library
+// implements except the weak algorithms. It is a deny list on purpose:
+// stronger algorithms added to the library are offered without a change
+// here.
+func algorithms() ssh.Algorithms {
+	lib := ssh.SupportedAlgorithms()
+	keep := func(l []string) []string {
+		return slices.DeleteFunc(l, weakAlgorithm)
+	}
+	return ssh.Algorithms{
+		KeyExchanges:   keep(lib.KeyExchanges),
+		Ciphers:        keep(lib.Ciphers),
+		MACs:           keep(lib.MACs),
+		HostKeys:       keep(lib.HostKeys),
+		PublicKeyAuths: keep(lib.PublicKeyAuths),
+	}
+}
+
 // New creates a server.
 func New(o Options) *Server {
 	if o.MaxStartups <= 0 {
@@ -121,11 +164,18 @@ func New(o Options) *Server {
 		startups: make(chan struct{}, o.MaxStartups), addrs: map[string]*addrState{},
 		backoffBase: backoffBase, maxConns: maxConns}
 	s.keys.Store(o.Keys)
+	algs := algorithms()
 	s.cfg = &ssh.ServerConfig{
-		ServerVersion:     "SSH-2.0-pathlatch",
-		PublicKeyCallback: s.publicKey,
-		AuthLogCallback:   s.authLog,
-		MaxAuthTries:      6,
+		Config: ssh.Config{
+			KeyExchanges: algs.KeyExchanges,
+			Ciphers:      algs.Ciphers,
+			MACs:         algs.MACs,
+		},
+		PublicKeyAuthAlgorithms: algs.PublicKeyAuths,
+		ServerVersion:           "SSH-2.0-pathlatch",
+		PublicKeyCallback:       s.publicKey,
+		AuthLogCallback:         s.authLog,
+		MaxAuthTries:            6,
 		// No PasswordCallback and no KeyboardInteractiveCallback: those
 		// methods are not offered at all.
 	}

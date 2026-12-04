@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -572,5 +573,61 @@ func TestKeyRevokedDuringLoginEndsSession(t *testing.T) {
 	waitLog(t, e, "session-revoked")
 	if strings.Contains(e.log.String(), `"event":"login"`) {
 		t.Errorf("revoked login logged as a login:\n%s", e.log)
+	}
+}
+
+// F-13 (review 2026-12-04): algorithms known to be weak are never
+// negotiated, whatever the SSH library still implements.
+func TestWeakAlgorithmsRefused(t *testing.T) {
+	e := setup(t, 0, 0)
+	for name, cfg := range map[string]ssh.Config{
+		"SHA-1 key exchange": {KeyExchanges: []string{ssh.InsecureKeyExchangeDH14SHA1}},
+		"SHA-1 MAC":          {Ciphers: []string{ssh.CipherAES128CTR}, MACs: []string{ssh.HMACSHA1}},
+		"truncated SHA-1":    {Ciphers: []string{ssh.CipherAES128CTR}, MACs: []string{ssh.InsecureHMACSHA196}},
+		"CBC cipher":         {Ciphers: []string{ssh.InsecureCipherAES128CBC}},
+		"RC4 cipher":         {Ciphers: []string{ssh.InsecureCipherRC4128}},
+	} {
+		c, err := ssh.Dial("tcp", e.addr, &ssh.ClientConfig{
+			Config: cfg, User: "x", Auth: []ssh.AuthMethod{ssh.PublicKeys(e.anna)},
+			HostKeyCallback: ssh.FixedHostKey(e.hostPub), Timeout: 5 * time.Second,
+		})
+		if err == nil {
+			c.Close()
+			t.Errorf("%s accepted", name)
+		}
+	}
+	// A client with the library's defaults still gets in.
+	c, err := e.dial(ssh.PublicKeys(e.anna))
+	if err != nil {
+		t.Fatalf("default client refused: %v", err)
+	}
+	c.Close()
+}
+
+// F-13: the server offers everything the SSH library implements except
+// the denied algorithms, so stronger algorithms added to the library
+// later are offered without a change here.
+func TestAlgorithmsFollowLibrary(t *testing.T) {
+	got := algorithms()
+	lib := ssh.SupportedAlgorithms()
+	for kind, pair := range map[string][2][]string{
+		"key exchange": {lib.KeyExchanges, got.KeyExchanges},
+		"cipher":       {lib.Ciphers, got.Ciphers},
+		"MAC":          {lib.MACs, got.MACs},
+		"public key":   {lib.PublicKeyAuths, got.PublicKeyAuths},
+	} {
+		for _, a := range pair[0] {
+			if !weakAlgorithm(a) && !slices.Contains(pair[1], a) {
+				t.Errorf("%s %s supported by the library but not offered", kind, a)
+			}
+		}
+		for _, a := range pair[1] {
+			if weakAlgorithm(a) {
+				t.Errorf("weak %s %s offered", kind, a)
+			}
+		}
+		if len(pair[1]) == 0 {
+			t.Errorf("no %s algorithms left", kind)
+		}
 	}
 }
