@@ -13,6 +13,9 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/Mikael-Gustavsson/pathlatch/internal/config"
+	"github.com/Mikael-Gustavsson/pathlatch/internal/policy"
 )
 
 // PL-01: a symlink inside an allowed directory that points outside the
@@ -395,5 +398,59 @@ func TestReadOnlyMountHint(t *testing.T) {
 	}
 	if _, err := g.Truncate("anna", root+"/projects/plan.md", 0, nil); err == nil || !strings.Contains(err.Error(), "ReadWritePaths=") {
 		t.Errorf("truncate on a read-only mount: %v, want a hint about ReadWritePaths=", err)
+	}
+}
+
+// F-01 (review 2026-12-04_2): "deny DIR" without "/**", under a broader
+// grant, must keep the files in DIR from being read, written, listed or
+// walked, and DIR itself out of listings.
+func TestDenyDirectoryWithoutStarStar(t *testing.T) {
+	root := tree(t)
+	r, err := config.ParseRules("rules", []byte(strings.ReplaceAll(`
+[anna]
+write  ROOT/**
+deny   ROOT/secret
+`, "ROOT", root)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New(policy.New(r))
+	p := root + "/secret/personal.csv"
+	if _, err := readAll(t, g, p); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("read %s: %v, want permission denied", p, err)
+	}
+	if _, _, err := g.Stat("anna", p); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("stat %s: %v, want permission denied", p, err)
+	}
+	if w, _, err := g.OpenWrite("anna", root+"/secret/new.csv", WriteFlags{Create: true}); !errors.Is(err, fs.ErrPermission) {
+		if err == nil {
+			w.Close()
+		}
+		t.Errorf("create in denied directory: %v, want permission denied", err)
+	}
+	if _, _, err := g.List("anna", root+"/secret"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("list denied directory: %v, want permission denied", err)
+	}
+	entries, _, err := g.List("anna", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fi := range entries {
+		if fi.Name() == "secret" {
+			t.Error("denied directory shown in listing")
+		}
+	}
+	if err := g.Walk("anna", func(a Access) {
+		if strings.HasPrefix(a.Path, root+"/secret") {
+			t.Errorf("walk reports %s as reachable", a.Path)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readAll(t, g, root+"/public/a.txt"); err != nil || got != "public a" {
+		t.Errorf("file outside the denied directory: %q, %v", got, err)
+	}
+	if _, err := os.Stat(root + "/secret/new.csv"); err == nil {
+		t.Error("file created in denied directory")
 	}
 }

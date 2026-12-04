@@ -128,7 +128,9 @@ an existing file), `write` (read, create, overwrite, truncate), `deny`.
 **Semantics:**
 
 1. Anything that matches no rule is denied.
-2. `deny` always wins.
+2. `deny` always wins, and a `deny` that matches a directory also covers
+   everything in it: `deny /srv/data/hr` is the same as
+   `deny /srv/data/hr/**`, and hides the directory.
 3. Otherwise the strongest matching permission applies: write > append > read.
 4. `*` matches within one directory level, `?` one byte, `**` (a whole
    segment) any number of levels. Nothing else is special.
@@ -327,6 +329,7 @@ Every guarantee above is tested. Run `go test -race ./...`.
 | Guarantee | Tests |
 | --- | --- |
 | Default deny, deny wins, strongest grant applies, rules per identity | `internal/policy/policy_test.go` `TestCheck` |
+| A `deny` on a directory covers everything in it, also without `/**` | `internal/policy/policy_test.go` `TestDenyDirectoryCoversContents`, `internal/fsguard/security_test.go` `TestDenyDirectoryWithoutStarStar` |
 | `..` and symlink escapes are refused | `internal/fsguard/fsguard_test.go` `TestOpenRead`; `internal/sshd/sshd_test.go` `TestReadAndList` |
 | Symlink swap after the check cannot redirect the open; no start without `openat2` | `TestSymlinkSwapAfterCheck`, `TestOpenNoFollowRejectsSymlinkComponents`, `TestNoOpenat2Refused`; `internal/cli` `TestServeChecksKernel` |
 | Case-insensitive filesystems are refused | `TestCaseInsensitiveFilesystemsRefused`, `TestCaseInsensitiveWriteAndLinkTarget`; `internal/cli` `TestCaseInsensitiveFilesystemChecked` |
