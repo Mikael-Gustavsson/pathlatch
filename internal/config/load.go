@@ -77,6 +77,23 @@ func Build(s Settings, keysData, rulesData []byte) (*Config, error) {
 		if _, ok := rules.SectionLine[k.Identity]; !ok {
 			c.Warnings = append(c.Warnings, fmt.Sprintf("%s:%d: identity %q has no section in %s and can reach nothing", keys.File, k.Line, k.Identity, rules.File))
 		}
+		if rules.RequiresSecurityKey(k.Identity) && !IsSecurityKey(k.PublicKey) {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s:%d: key %s cannot be used: [%s] requires a security key (%s:%d)",
+				keys.File, k.Line, k.Fingerprint, k.Identity, rules.File, rules.SecurityKeyLine[k.Identity]))
+		}
+	}
+	for _, id := range ids {
+		if !rules.RequiresSecurityKey(id) || !keys.HasIdentity(id) {
+			continue
+		}
+		hasSK := false
+		for _, k := range keys.List {
+			hasSK = hasSK || (k.Identity == id && IsSecurityKey(k.PublicKey))
+		}
+		if !hasSK {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s:%d: [%s] requires a security key but has no security key in %s and cannot log in",
+				rules.File, rules.SecurityKeyLine[id], id, keys.File))
+		}
 	}
 	return c, nil
 }

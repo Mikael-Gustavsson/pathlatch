@@ -733,3 +733,37 @@ func TestConnectionsPerIdentityLimited(t *testing.T) {
 	clients[0].Close()
 	dialEventually(t, e).Close()
 }
+
+// F-02 (review 2026-12-04): an identity whose rules say "require
+// security-key" logs in with a FIDO2 key only, and adding the requirement
+// ends its sessions with other keys.
+func TestSecurityKeyRequired(t *testing.T) {
+	sk := newSKSigner(t, 0x01)
+	e := setup(t, 0, 0)
+	keys, err := config.ParseKeys("keys", []byte(keyLine("anna", e.anna)+keyLine("anna", sk)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.SetKeys(keys)
+	_, plain := e.sftp(e.anna)
+
+	rules, err := config.ParseRules("rules", []byte(strings.ReplaceAll(
+		"[anna]\nrequire security-key\nread ROOT/public/**\n", "ROOT", e.root)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.opts.Guard.SetPolicy(policy.New(rules))
+	e.srv.SetKeys(keys) // as a reload does after the new rules
+	waitClosed(t, plain, 3*time.Second)
+
+	if c, err := e.dial(ssh.PublicKeys(e.anna)); err == nil {
+		c.Close()
+		t.Error("software key accepted for an identity that requires a security key")
+	}
+	waitLog(t, e, "requires a security key")
+	c, err := e.dial(ssh.PublicKeys(sk))
+	if err != nil {
+		t.Fatalf("security key refused: %v", err)
+	}
+	c.Close()
+}

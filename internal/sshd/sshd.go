@@ -194,6 +194,10 @@ func (s *Server) publicKey(meta ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permi
 	if !ok {
 		return nil, &unknownKeyError{fingerprint: ssh.FingerprintSHA256(pub)}
 	}
+	if !s.keyTypeAllowed(k.Identity, pub) {
+		return nil, &unknownKeyError{fingerprint: ssh.FingerprintSHA256(pub),
+			reason: "identity " + k.Identity + " requires a security key"}
+	}
 	// Note: "no-touch-required" is never set, so the SSH library requires
 	// the user-presence (touch) flag on every FIDO2 signature.
 	return &ssh.Permissions{Extensions: map[string]string{
@@ -215,9 +219,20 @@ func (s *Server) authLog(meta ssh.ConnMetadata, method string, err error) {
 
 // unknownKeyError is returned for a key that is not in the keys file. It
 // carries the fingerprint so that the audit log can name the key.
-type unknownKeyError struct{ fingerprint string }
+type unknownKeyError struct{ fingerprint, reason string }
 
-func (e *unknownKeyError) Error() string { return "unknown key" }
+func (e *unknownKeyError) Error() string {
+	if e.reason != "" {
+		return e.reason
+	}
+	return "unknown key"
+}
+
+// keyTypeAllowed reports whether the current rules let identity id log
+// in with pub: an identity that requires a security key needs an sk- key.
+func (s *Server) keyTypeAllowed(id string, pub ssh.PublicKey) bool {
+	return !s.opts.Guard.Policy().RequiresSecurityKey(id) || config.IsSecurityKey(pub)
+}
 
 // offeredKey returns the fingerprint of the key a failed public-key attempt
 // offered.
@@ -237,10 +252,10 @@ func (s *Server) SetKeys(k *config.Keys) {
 	defer s.mu.Unlock()
 	for c, fp := range s.conns {
 		id := c.Permissions.Extensions[extIdentity]
-		if !accepts(k, fp, id) {
+		if !s.accepts(k, fp, id) {
 			s.opts.Log.Log(audit.Event{
 				Event: "session-revoked", Remote: c.RemoteAddr().String(), Identity: id, Key: fp,
-				Result: audit.OK, Reason: "key removed from keys file",
+				Result: audit.OK, Reason: "key removed from keys file, or no longer allowed by the rules",
 			})
 			c.Close()
 		}
@@ -258,11 +273,12 @@ func (s *Server) sessionsLocked(id string) int {
 	return n
 }
 
-// accepts reports whether k still accepts the key fp for identity id.
-func accepts(k *config.Keys, fp, id string) bool {
+// accepts reports whether k and the current rules still accept the key
+// fp for identity id.
+func (s *Server) accepts(k *config.Keys, fp, id string) bool {
 	for _, e := range k.List {
 		if e.Fingerprint == fp && e.Identity == id {
-			return true
+			return s.keyTypeAllowed(id, e.PublicKey)
 		}
 	}
 	return false
@@ -474,7 +490,7 @@ func (s *Server) handle(nc net.Conn, host string) {
 	// the handshake checked the old keys, closes the gap between the two:
 	// either SetKeys sees this session, or this check sees the new keys.
 	s.mu.Lock()
-	if !accepts(s.keys.Load(), fp, id) {
+	if !s.accepts(s.keys.Load(), fp, id) {
 		s.mu.Unlock()
 		s.connClosed()
 		s.opts.Log.Log(audit.Event{
