@@ -1,0 +1,200 @@
+// Package policy is Pathlatch's rules engine. It answers one question —
+// may this identity perform this operation on this path? — and explains its
+// answer. It never touches the filesystem: callers must pass the fully
+// resolved, clean absolute path of the file in question.
+package policy
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/Mikael-Gustavsson/pathlatch/internal/config"
+)
+
+// Op is a file operation that needs a permission.
+type Op int
+
+// Operations, each requiring the permission of the same name (or stronger).
+const (
+	OpRead Op = iota + 1
+	OpAppend
+	OpWrite
+)
+
+func (o Op) String() string {
+	switch o {
+	case OpRead:
+		return "read"
+	case OpAppend:
+		return "append"
+	case OpWrite:
+		return "write"
+	}
+	return "unknown"
+}
+
+func (o Op) required() config.Perm {
+	switch o {
+	case OpRead:
+		return config.PermRead
+	case OpAppend:
+		return config.PermAppend
+	case OpWrite:
+		return config.PermWrite
+	}
+	return config.PermDeny // unknown operations can never be satisfied
+}
+
+// Decision is the engine's answer, with enough detail to explain it.
+type Decision struct {
+	Allowed bool
+	// Granted is the effective permission on the path: PermNone when no
+	// rule matches, PermDeny when a deny rule matches.
+	Granted config.Perm
+	// Rule is the rule that decided the outcome, or nil when no rule matched.
+	Rule   *config.Rule
+	Reason string
+}
+
+// Engine evaluates rules. It is safe for concurrent use and immutable;
+// reloading the configuration means building a new Engine.
+type Engine struct {
+	rules *config.Rules
+}
+
+// New builds an engine over parsed rules.
+func New(r *config.Rules) *Engine { return &Engine{rules: r} }
+
+// Effective returns the permission the identity has on path, and the rule
+// that grants or denies it. Semantics:
+//
+//  1. anything that matches no rule is denied;
+//  2. a matching deny rule always wins;
+//  3. otherwise the strongest matching grant applies (write > append > read).
+func (e *Engine) Effective(identity, path string) (config.Perm, *config.Rule) {
+	if e == nil || e.rules == nil {
+		return config.PermNone, nil
+	}
+	best := config.PermNone
+	var bestRule *config.Rule
+	rules := e.rules.ByIdentity[identity]
+	for i := range rules {
+		r := &rules[i]
+		if !r.Pattern.Match(path) {
+			continue
+		}
+		if r.Perm == config.PermDeny {
+			return config.PermDeny, r
+		}
+		if r.Perm > best {
+			best, bestRule = r.Perm, r
+		}
+	}
+	return best, bestRule
+}
+
+// Check decides whether identity may perform op on path.
+func (e *Engine) Check(identity, path string, op Op) Decision {
+	granted, rule := e.Effective(identity, path)
+	d := Decision{Granted: granted, Rule: rule}
+	switch {
+	case granted == config.PermDeny:
+		d.Reason = fmt.Sprintf("denied by deny rule on line %d (%s)", rule.Line, rule.Pattern)
+	case granted == config.PermNone:
+		d.Reason = "no rule matches"
+	case granted >= op.required():
+		d.Allowed = true
+		d.Reason = fmt.Sprintf("allowed by %s rule on line %d (%s)", granted, rule.Line, rule.Pattern)
+	default:
+		d.Reason = fmt.Sprintf("%s rule on line %d (%s) does not allow %s", granted, rule.Line, rule.Pattern, op)
+	}
+	return d
+}
+
+// DirVisible reports whether directory dir should be shown to identity:
+// true when some grant could match a path below it and no deny rule of the
+// form ".../**" covers the whole directory.
+func (e *Engine) DirVisible(identity, dir string) bool {
+	if e == nil || e.rules == nil {
+		return false
+	}
+	rules := e.rules.ByIdentity[identity]
+	for i := range rules {
+		r := &rules[i]
+		if r.Perm == config.PermDeny && strings.HasSuffix(r.Pattern.String(), "/**") && r.Pattern.Match(dir) {
+			return false
+		}
+	}
+	for i := range rules {
+		r := &rules[i]
+		if r.Perm != config.PermDeny && r.Pattern.CouldMatchBelow(dir) {
+			return true
+		}
+	}
+	return false
+}
+
+// Roots returns the distinct static prefixes of identity's grant rules,
+// sorted, with any prefix that lies inside another removed. Walking these
+// directories visits every file a grant could match.
+func (e *Engine) Roots(identity string) []string {
+	if e == nil || e.rules == nil {
+		return nil
+	}
+	var prefixes []string
+	for _, r := range e.rules.ByIdentity[identity] {
+		if r.Perm != config.PermDeny {
+			prefixes = append(prefixes, r.Pattern.StaticPrefix())
+		}
+	}
+	sort.Strings(prefixes)
+	var out []string
+	for _, p := range prefixes {
+		if len(out) > 0 {
+			last := out[len(out)-1]
+			if p == last || last == "/" || strings.HasPrefix(p, last+"/") {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// StartDir returns the directory an SFTP session starts in: the deepest
+// directory shared by all of identity's grant rules, or "/".
+func (e *Engine) StartDir(identity string) string {
+	roots := e.Roots(identity)
+	if len(roots) == 0 {
+		return "/"
+	}
+	common := strings.Split(strings.TrimPrefix(dirOf(roots[0], e, identity), "/"), "/")
+	for _, r := range roots[1:] {
+		segs := strings.Split(strings.TrimPrefix(dirOf(r, e, identity), "/"), "/")
+		n := 0
+		for n < len(common) && n < len(segs) && common[n] == segs[n] {
+			n++
+		}
+		common = common[:n]
+	}
+	if len(common) == 0 || (len(common) == 1 && common[0] == "") {
+		return "/"
+	}
+	return "/" + strings.Join(common, "/")
+}
+
+// dirOf returns root itself if it is the static prefix of a wildcard rule
+// (a directory), or its parent if root is a literal file rule.
+func dirOf(root string, e *Engine, identity string) string {
+	for _, r := range e.rules.ByIdentity[identity] {
+		if r.Perm != config.PermDeny && !r.Pattern.HasWildcard() && r.Pattern.String() == root {
+			i := strings.LastIndex(root, "/")
+			if i <= 0 {
+				return "/"
+			}
+			return root[:i]
+		}
+	}
+	return root
+}

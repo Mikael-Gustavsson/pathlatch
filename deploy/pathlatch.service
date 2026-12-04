@@ -1,0 +1,43 @@
+[Unit]
+Description=Pathlatch rule-limited SFTP service
+Documentation=https://github.com/Mikael-Gustavsson/pathlatch
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pathlatch
+Group=pathlatch
+ExecStart=/usr/local/bin/pathlatch serve -config /etc/pathlatch/pathlatch.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+# Defence in depth. Pathlatch needs to read and write the served files, so
+# the filesystem is not made read-only here; restrict it further with
+# ReadOnlyPaths= / InaccessiblePaths= for directories it must never touch.
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StateDirectory=pathlatch
+StateDirectoryMode=0700
+LogsDirectory=pathlatch
+
+[Install]
+WantedBy=multi-user.target

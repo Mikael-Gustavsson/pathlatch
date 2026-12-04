@@ -1,0 +1,296 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+)
+
+type fixture struct {
+	dir, data, conf, rules string
+	signer                 ssh.Signer
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	dir, _ := filepath.EvalSymlinks(t.TempDir())
+	f := &fixture{dir: dir, data: filepath.Join(dir, "data"), conf: filepath.Join(dir, "pathlatch.conf"), rules: filepath.Join(dir, "rules")}
+	for name, body := range map[string]string{
+		"public/a.txt":           "a",
+		"projects/plan.md":       "plan",
+		"projects/internal-x.md": "x",
+		"secret/personal.csv":    "secret",
+	} {
+		p := filepath.Join(f.data, name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(body), 0o644)
+	}
+	os.Symlink("../projects/plan.md", filepath.Join(f.data, "public/plan-link"))
+	_, priv, _ := ed25519.GenerateKey(rand.Reader)
+	f.signer, _ = ssh.NewSignerFromKey(priv)
+	keyLine := "anna " + string(ssh.MarshalAuthorizedKey(f.signer.PublicKey()))
+	os.WriteFile(filepath.Join(dir, "keys"), []byte(keyLine), 0o644)
+	f.writeRules(t, `
+[anna]
+read   DATA/public/**
+write  DATA/projects/*.md
+deny   DATA/projects/internal-*.md
+`)
+	os.WriteFile(f.conf, []byte("listen = 127.0.0.1:0\nkeys_file = keys\nrules_file = rules\nhost_key_file = host_key\nlog_file = audit.log\n"), 0o644)
+	return f
+}
+
+func (f *fixture) writeRules(t *testing.T, src string) {
+	t.Helper()
+	if err := os.WriteFile(f.rules, []byte(strings.ReplaceAll(src, "DATA", f.data)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *fixture) run(args ...string) (int, string, string) {
+	var out, errb bytes.Buffer
+	code := run(context.Background(), append(args[:1:1], append([]string{"-config", f.conf}, args[1:]...)...), &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func TestValidate(t *testing.T) {
+	f := newFixture(t)
+	code, out, errs := f.run("validate")
+	if code != 0 || !strings.Contains(out, "configuration is valid: 1 keys for 1 identities, 1 rule sections") {
+		t.Fatalf("code %d\n%s\n%s", code, out, errs)
+	}
+	// A rule pointing at a missing directory gives a warning (C4).
+	f.writeRules(t, "[anna]\nread DATA/missing/*.txt\n")
+	_, out, _ = f.run("validate")
+	if !strings.Contains(out, "warning:") || !strings.Contains(out, "matches nothing") {
+		t.Errorf("no warning for missing target:\n%s", out)
+	}
+	// Errors give exit code 1 and line numbers (C2).
+	f.writeRules(t, "[anna]\nread DATA/public/**\nwrtie DATA/x\nread relative\n")
+	code, _, errs = f.run("validate")
+	if code != 1 || !strings.Contains(errs, "rules:3:") || !strings.Contains(errs, "rules:4:") || !strings.Contains(errs, "NOT valid") {
+		t.Errorf("code %d\n%s", code, errs)
+	}
+}
+
+func TestCheck(t *testing.T) {
+	f := newFixture(t)
+	code, out, errs := f.run("check", "anna")
+	if code != 0 {
+		t.Fatalf("code %d: %s", code, errs)
+	}
+	for _, want := range []string{
+		"read        line 3  " + f.data + "/public/a.txt",
+		"write       line 4  " + f.data + "/projects/plan.md",
+		f.data + "/public/plan-link -> " + f.data + "/projects/plan.md",
+		"3 files reachable by anna",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("check output lacks %q:\n%s", want, out)
+		}
+	}
+	for _, bad := range []string{"internal-x.md", "personal.csv"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("check lists %s", bad)
+		}
+	}
+	if code, _, _ := f.run("check", "nobody"); code != 1 {
+		t.Error("check of unknown identity succeeded")
+	}
+}
+
+func TestExplain(t *testing.T) {
+	f := newFixture(t)
+	_, out, _ := f.run("explain", "anna", f.data+"/projects/internal-x.md")
+	if !regexp.MustCompile(`read:\s+denied, denied by deny rule on line 5`).MatchString(out) {
+		t.Errorf("deny not explained:\n%s", out)
+	}
+	_, out, _ = f.run("explain", "anna", f.data+"/public/plan-link")
+	if !regexp.MustCompile(`resolves to:\s+`+regexp.QuoteMeta(f.data+"/projects/plan.md")).MatchString(out) || !regexp.MustCompile(`write:\s+allowed`).MatchString(out) {
+		t.Errorf("symlink not explained:\n%s", out)
+	}
+	_, out, _ = f.run("explain", "anna", f.data+"/secret/personal.csv")
+	if !regexp.MustCompile(`read:\s+denied, no rule matches`).MatchString(out) {
+		t.Errorf("no-rule case:\n%s", out)
+	}
+	_, out, _ = f.run("explain", "anna", f.data+"/projects")
+	if !strings.Contains(out, "directory, visible") {
+		t.Errorf("directory case:\n%s", out)
+	}
+	_, out, _ = f.run("explain", "anna", f.data+"/projects/new.md")
+	if !regexp.MustCompile(`exists:\s+no`).MatchString(out) || !regexp.MustCompile(`write:\s+allowed`).MatchString(out) {
+		t.Errorf("missing-file case:\n%s", out)
+	}
+}
+
+func TestFingerprintStable(t *testing.T) {
+	f := newFixture(t)
+	_, a, _ := f.run("fingerprint")
+	_, b, _ := f.run("fingerprint")
+	if !strings.HasPrefix(a, "SHA256:") || a != b {
+		t.Errorf("fingerprints %q %q", a, b)
+	}
+}
+
+func TestUsage(t *testing.T) {
+	var out, errb bytes.Buffer
+	if run(context.Background(), []string{"frobnicate"}, &out, &errb) != 2 {
+		t.Error("unknown command accepted")
+	}
+	if run(context.Background(), nil, &out, &errb) != 2 {
+		t.Error("no command accepted")
+	}
+	out.Reset()
+	if run(context.Background(), []string{"version"}, &out, &errb) != 0 || !strings.HasPrefix(out.String(), "pathlatch ") {
+		t.Errorf("version: %q", out.String())
+	}
+	f := newFixture(t)
+	if code, _, _ := f.run("explain", "anna"); code != 2 {
+		t.Error("explain with missing argument accepted")
+	}
+	if code, _, errs := run3(context.Background(), "validate", "-config", f.dir+"/nope.conf"); code != 1 || !strings.Contains(errs, "nope.conf") {
+		t.Errorf("missing explicit config: %d %s", code, errs)
+	}
+}
+
+func run3(ctx context.Context, args ...string) (int, string, string) {
+	var out, errb bytes.Buffer
+	code := run(ctx, args, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func TestServeRefusesRoot(t *testing.T) {
+	f := newFixture(t)
+	geteuid = func() int { return 0 }
+	defer func() { geteuid = os.Geteuid }()
+	code, _, errs := f.run("serve")
+	if code != 1 || !strings.Contains(errs, "refusing to run as root") {
+		t.Errorf("code %d: %s", code, errs)
+	}
+}
+
+func TestServeRefusesInvalidConfig(t *testing.T) {
+	f := newFixture(t)
+	geteuid = func() int { return 1000 }
+	defer func() { geteuid = os.Geteuid }()
+	f.writeRules(t, "[anna]\nbogus DATA/x\n")
+	code, _, errs := f.run("serve")
+	if code != 1 || !strings.Contains(errs, "not starting") {
+		t.Errorf("code %d: %s", code, errs)
+	}
+}
+
+type lockedBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// End to end: start the server, read a file, then change the rules file
+// and see the change take effect; a broken rules file keeps the old rules.
+func TestServeAndReload(t *testing.T) {
+	f := newFixture(t)
+	geteuid = func() int { return 1000 }
+	pollInterval = 50 * time.Millisecond
+	defer func() { geteuid = os.Geteuid; pollInterval = 5 * time.Second }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var out, errb lockedBuf
+	done := make(chan int)
+	go func() { done <- run(ctx, []string{"serve", "-config", f.conf}, &out, &errb) }()
+
+	re := regexp.MustCompile(`listening on (127\.0\.0\.1:\d+)`)
+	waitFor(t, "listening", func() bool { return re.MatchString(errb.String()) })
+	addr := re.FindStringSubmatch(errb.String())[1]
+
+	dialSFTP := func() (*sftp.Client, *ssh.Client) {
+		c, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{User: "x", Auth: []ssh.AuthMethod{ssh.PublicKeys(f.signer)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(), Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := sftp.NewClient(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s, c
+	}
+	canRead := func(p string) bool {
+		s, c := dialSFTP()
+		defer c.Close()
+		defer s.Close()
+		fh, err := s.Open(p)
+		if err != nil {
+			return false
+		}
+		fh.Close()
+		return true
+	}
+
+	target := f.data + "/public/a.txt"
+	if !canRead(target) {
+		t.Fatal("cannot read allowed file")
+	}
+	// Remove the read rule: access stops after the file is picked up.
+	f.writeRules(t, "[anna]\nwrite DATA/projects/*.md\n")
+	waitFor(t, "reload", func() bool { return strings.Count(out.String(), `"event":"reload","result":"ok"`) >= 1 })
+	if canRead(target) {
+		t.Error("read still allowed after rule removed")
+	}
+	// A broken rules file is rejected and the previous rules stay in force.
+	f.writeRules(t, "[anna]\nread DATA/public/**\nnonsense\n")
+	waitFor(t, "failed reload", func() bool { return strings.Contains(out.String(), `"event":"reload","result":"error"`) })
+	if canRead(target) {
+		t.Error("broken rules file took effect")
+	}
+	if !strings.Contains(errb.String(), "reload failed; previous configuration kept") {
+		t.Error("failed reload not reported")
+	}
+	// The audit log file gets the same entries as stdout.
+	b, _ := os.ReadFile(filepath.Join(f.dir, "audit.log"))
+	if !strings.Contains(string(b), `"event":"reload"`) {
+		t.Error("log file not written")
+	}
+	cancel()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("serve exit code %d: %s", code, errb.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not stop")
+	}
+}

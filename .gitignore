@@ -1,0 +1,4 @@
+/pathlatch
+/dist/
+*.test
+*.out

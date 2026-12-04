@@ -1,0 +1,16 @@
+# Pathlatch keys file: who may log in.
+#
+# One key per line: identity name, then the public key exactly as it appears
+# in the user's .pub file. An identity may have several keys (one per
+# computer, for example). Identity names use lowercase letters, digits,
+# '.', '_' and '-'.
+#
+# Accepted key types: ssh-ed25519, ecdsa-sha2-nistp256, FIDO2 security keys
+# (sk-ssh-ed25519@openssh.com, sk-ecdsa-sha2-nistp256@openssh.com) and RSA
+# of at least 3072 bits. FIDO2 keys always require a touch.
+#
+# Give an LLM agent its own identity and key, never a person's key.
+
+# anna         ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... anna@laptop
+# anna         sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t... anna@yubikey
+# anna-agent   ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... anna-agent

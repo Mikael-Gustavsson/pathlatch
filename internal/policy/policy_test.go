@@ -1,0 +1,152 @@
+package policy
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/Mikael-Gustavsson/pathlatch/internal/config"
+)
+
+const rulesSrc = `
+[anna]
+read    /srv/data/public/**
+write   /srv/data/projects/*.md
+append  /srv/data/logs/*.log
+read    /srv/data/logs/*.log
+deny    /srv/data/projects/internal-*.md
+deny    /srv/data/public/secret/**
+read    /srv/data/projects/*.md
+
+[bertil]
+read    /srv/data/projects/*.md
+`
+
+func engine(t *testing.T) *Engine {
+	t.Helper()
+	r, err := config.ParseRules("rules", []byte(rulesSrc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(r)
+}
+
+func TestCheck(t *testing.T) {
+	e := engine(t)
+	cases := []struct {
+		id, path string
+		op       Op
+		allowed  bool
+		line     int // 0: no rule
+	}{
+		// default deny
+		{"anna", "/etc/passwd", OpRead, false, 0},
+		{"anna", "/srv/data/other.txt", OpRead, false, 0},
+		{"nobody", "/srv/data/public/a.txt", OpRead, false, 0},
+		// read
+		{"anna", "/srv/data/public/a.txt", OpRead, true, 3},
+		{"anna", "/srv/data/public/deep/b.txt", OpRead, true, 3},
+		{"anna", "/srv/data/public/a.txt", OpAppend, false, 3},
+		{"anna", "/srv/data/public/a.txt", OpWrite, false, 3},
+		// write implies read and append; strongest grant wins over a later read
+		{"anna", "/srv/data/projects/plan.md", OpRead, true, 4},
+		{"anna", "/srv/data/projects/plan.md", OpAppend, true, 4},
+		{"anna", "/srv/data/projects/plan.md", OpWrite, true, 4},
+		// append implies read but not write, even with an extra read rule
+		{"anna", "/srv/data/logs/x.log", OpRead, true, 5},
+		{"anna", "/srv/data/logs/x.log", OpAppend, true, 5},
+		{"anna", "/srv/data/logs/x.log", OpWrite, false, 5},
+		// deny wins over every grant, whatever the order in the file
+		{"anna", "/srv/data/projects/internal-plan.md", OpRead, false, 7},
+		{"anna", "/srv/data/public/secret/key.txt", OpRead, false, 8},
+		// rules are per identity
+		{"bertil", "/srv/data/projects/plan.md", OpRead, true, 12},
+		{"bertil", "/srv/data/projects/plan.md", OpWrite, false, 12},
+		{"bertil", "/srv/data/public/a.txt", OpRead, false, 0},
+	}
+	for _, c := range cases {
+		d := e.Check(c.id, c.path, c.op)
+		if d.Allowed != c.allowed {
+			t.Errorf("%s %s %s: allowed=%v want %v (%s)", c.id, c.op, c.path, d.Allowed, c.allowed, d.Reason)
+		}
+		line := 0
+		if d.Rule != nil {
+			line = d.Rule.Line
+		}
+		if line != c.line {
+			t.Errorf("%s %s %s: decided by line %d, want %d", c.id, c.op, c.path, line, c.line)
+		}
+		if d.Reason == "" {
+			t.Errorf("%s %s %s: empty reason", c.id, c.op, c.path)
+		}
+	}
+}
+
+func TestReasons(t *testing.T) {
+	e := engine(t)
+	if r := e.Check("anna", "/x", OpRead).Reason; r != "no rule matches" {
+		t.Errorf("reason = %q", r)
+	}
+	if r := e.Check("anna", "/srv/data/projects/internal-a.md", OpRead).Reason; !strings.Contains(r, "deny rule on line 7") {
+		t.Errorf("reason = %q", r)
+	}
+	if r := e.Check("anna", "/srv/data/logs/a.log", OpWrite).Reason; !strings.Contains(r, "does not allow write") {
+		t.Errorf("reason = %q", r)
+	}
+}
+
+func TestDirVisible(t *testing.T) {
+	e := engine(t)
+	cases := map[string]bool{
+		"/":                       true,
+		"/srv":                    true,
+		"/srv/data":               true,
+		"/srv/data/projects":      true,
+		"/srv/data/public/deep":   true,
+		"/srv/data/public/secret": false, // fully denied
+		"/srv/data/projects/sub":  false, // *.md does not reach below
+		"/etc":                    false,
+		"/srv/other":              false,
+	}
+	for dir, want := range cases {
+		if got := e.DirVisible("anna", dir); got != want {
+			t.Errorf("DirVisible(anna, %q) = %v, want %v", dir, got, want)
+		}
+	}
+	if e.DirVisible("nobody", "/srv") {
+		t.Error("identity without rules sees directories")
+	}
+}
+
+func TestRootsAndStartDir(t *testing.T) {
+	e := engine(t)
+	got := e.Roots("anna")
+	want := []string{"/srv/data/logs", "/srv/data/projects", "/srv/data/public"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Roots = %v, want %v", got, want)
+	}
+	if s := e.StartDir("anna"); s != "/srv/data" {
+		t.Errorf("StartDir(anna) = %q", s)
+	}
+	if s := e.StartDir("bertil"); s != "/srv/data/projects" {
+		t.Errorf("StartDir(bertil) = %q", s)
+	}
+	if s := e.StartDir("nobody"); s != "/" {
+		t.Errorf("StartDir(nobody) = %q", s)
+	}
+	r, _ := config.ParseRules("r", []byte("[x]\nread /srv/one/file.txt\n"))
+	if s := New(r).StartDir("x"); s != "/srv/one" {
+		t.Errorf("StartDir for literal file = %q", s)
+	}
+	r, _ = config.ParseRules("r", []byte("[x]\nread /**\nread /srv/a/*\n"))
+	if got := New(r).Roots("x"); !reflect.DeepEqual(got, []string{"/"}) {
+		t.Errorf("Roots with /** = %v", got)
+	}
+}
+
+func TestNilEngineDeniesEverything(t *testing.T) {
+	var e *Engine
+	if e.Check("anna", "/srv/a", OpRead).Allowed || e.DirVisible("anna", "/") {
+		t.Error("nil engine allowed access")
+	}
+}

@@ -1,0 +1,152 @@
+package config
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// Config is a fully loaded and validated configuration.
+type Config struct {
+	Settings Settings
+	Keys     *Keys
+	Rules    *Rules
+	// Warnings are problems that do not stop the service but that the
+	// data steward should see, such as a section with no keys.
+	Warnings []string
+}
+
+// LoadSettings reads the settings file at path, or returns the defaults if
+// path is empty.
+func LoadSettings(path string) (Settings, error) {
+	if path == "" {
+		return DefaultSettings(), nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Settings{}, err
+	}
+	return ParseSettings(path, data, filepath.Dir(path))
+}
+
+// Load reads the keys and rules files named in s and cross-checks them.
+func Load(s Settings) (*Config, error) {
+	kdata, err := os.ReadFile(s.KeysFile)
+	if err != nil {
+		return nil, fmt.Errorf("keys file: %w", err)
+	}
+	rdata, err := os.ReadFile(s.RulesFile)
+	if err != nil {
+		return nil, fmt.Errorf("rules file: %w", err)
+	}
+	return Build(s, kdata, rdata)
+}
+
+// Build parses keys and rules from memory and cross-checks them.
+func Build(s Settings, keysData, rulesData []byte) (*Config, error) {
+	keys, kerr := ParseKeys(s.KeysFile, keysData)
+	rules, rerr := ParseRules(s.RulesFile, rulesData)
+	if err := errors.Join(kerr, rerr); err != nil {
+		return nil, err
+	}
+	c := &Config{Settings: s, Keys: keys, Rules: rules}
+	ids := make([]string, 0, len(rules.SectionLine))
+	for id := range rules.SectionLine {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		if !keys.HasIdentity(id) {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s:%d: section [%s] has no key in %s", rules.File, rules.SectionLine[id], id, keys.File))
+		}
+	}
+	for _, k := range keys.List {
+		if _, ok := rules.SectionLine[k.Identity]; !ok {
+			c.Warnings = append(c.Warnings, fmt.Sprintf("%s:%d: identity %q has no section in %s and can reach nothing", keys.File, k.Line, k.Identity, rules.File))
+		}
+	}
+	return c, nil
+}
+
+// LoadOrCreateHostKey loads the server's private host key, creating a new
+// ed25519 key with mode 0600 if the file does not exist. An existing key
+// file that group or others can read is rejected.
+func LoadOrCreateHostKey(path string) (signer ssh.Signer, created bool, err error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		_, priv, gerr := ed25519.GenerateKey(rand.Reader)
+		if gerr != nil {
+			return nil, false, gerr
+		}
+		block, merr := ssh.MarshalPrivateKey(priv, "pathlatch host key")
+		if merr != nil {
+			return nil, false, merr
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, false, err
+		}
+		f, oerr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if oerr != nil {
+			return nil, false, oerr
+		}
+		if werr := pem.Encode(f, block); werr != nil {
+			f.Close()
+			return nil, false, werr
+		}
+		if cerr := f.Close(); cerr != nil {
+			return nil, false, cerr
+		}
+		signer, err = ssh.NewSignerFromKey(priv)
+		return signer, true, err
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, false, err
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return nil, false, fmt.Errorf("host key %s is readable by group or others (mode %v); run chmod 600", path, fi.Mode().Perm())
+	}
+	signer, err = ssh.ParsePrivateKey(data)
+	return signer, false, err
+}
+
+// OpenLogFile opens the audit log file for appending, creating it with mode
+// 0640 if needed.
+func OpenLogFile(path string) (io.WriteCloser, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o640)
+}
+
+// Stamp identifies a version of a file by modification time and size. It
+// is used to notice edits to the keys and rules files.
+type Stamp struct {
+	ModTime int64
+	Size    int64
+	Exists  bool
+}
+
+// FileStamp returns the current stamp of path.
+func FileStamp(path string) Stamp {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return Stamp{}
+	}
+	return Stamp{ModTime: fi.ModTime().UnixNano(), Size: fi.Size(), Exists: true}
+}
+
+// FileExists reports whether path exists.
+func FileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}

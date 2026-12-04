@@ -1,0 +1,103 @@
+# Getting started with a Pathlatch release
+
+This guide installs a released binary on a Linux server. To build from
+source instead, see the README.
+
+> **Status: proof of concept.** Not externally audited. Do not rely on
+> Pathlatch as the only barrier in front of sensitive data.
+
+## 1. Download and verify
+
+Pick the archive for your CPU (`amd64` for most servers, `arm64` for ARM),
+then check it against `SHA256SUMS` before unpacking:
+
+```sh
+VERSION=vX.Y.Z      # the release you want, e.g. v0.1.0
+ARCH=amd64          # or arm64
+BASE=https://github.com/Mikael-Gustavsson/pathlatch/releases/download/$VERSION
+
+curl -LO "$BASE/pathlatch-$VERSION-linux-$ARCH.tar.gz"
+curl -LO "$BASE/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "pathlatch-$VERSION-linux-$ARCH.tar.gz"
+cd "pathlatch-$VERSION-linux-$ARCH"
+./pathlatch version
+```
+
+The archive contains the static `pathlatch` binary, this guide, the
+README, the licence, commented example configuration (`examples/`) and a
+hardened systemd unit (`deploy/pathlatch.service`).
+
+Requirements: Linux, kernel 5.6 or later recommended (`openat2`); older
+kernels use a verified fallback. No other dependencies.
+
+## 2. Install
+
+```sh
+sudo install -m 0755 pathlatch /usr/local/bin/
+sudo useradd --system --home-dir /var/lib/pathlatch --shell /usr/sbin/nologin pathlatch
+sudo install -d -m 0755 /etc/pathlatch
+sudo install -m 0644 examples/pathlatch.conf examples/keys examples/rules /etc/pathlatch/
+```
+
+Give the `pathlatch` user read access to the files it should serve (and
+write access where rules allow writing), and **no** access to sensitive
+files. That Unix-level separation is a second, independent barrier.
+Pathlatch refuses to run as root.
+
+## 3. Configure
+
+1. `/etc/pathlatch/pathlatch.conf`: the default listens on
+   `127.0.0.1:2222` only. Set `listen = 0.0.0.0:2222` to accept remote
+   connections.
+2. `/etc/pathlatch/keys`: one line per identity, `name  public-key`
+   (the contents of the user's `.pub` file).
+3. `/etc/pathlatch/rules`: one `[name]` section per identity with
+   `read`, `append`, `write` or `deny` lines, for example:
+
+   ```
+   [anna]
+   read    /srv/data/public/**
+   write   /srv/data/projects/*.md
+   deny    /srv/data/projects/internal-*.md
+   ```
+
+   Anything no rule allows is denied, and `deny` always wins.
+
+Check the result before starting:
+
+```sh
+pathlatch validate -config /etc/pathlatch/pathlatch.conf
+pathlatch check    -config /etc/pathlatch/pathlatch.conf anna
+pathlatch explain  -config /etc/pathlatch/pathlatch.conf anna /srv/data/projects/plan.md
+```
+
+## 4. Run as a service
+
+```sh
+sudo install -m 0644 deploy/pathlatch.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now pathlatch
+sudo -u pathlatch pathlatch fingerprint -config /etc/pathlatch/pathlatch.conf
+journalctl -u pathlatch      # startup message, host key fingerprint, audit log
+```
+
+Give users the host key fingerprint so they can verify it on first connect.
+Changes to `keys` and `rules` are picked up within seconds, or at once with
+`sudo systemctl reload pathlatch`.
+
+## 5. Connect
+
+```sh
+sftp -P 2222 anna@server
+sshfs -p 2222 anna@server:/srv/data ~/data
+```
+
+The user name is ignored; the key decides the identity. Turn off "safe
+write" / "atomic save" in editors, since renames are not supported in this
+version.
+
+## More
+
+- Full documentation: [README](https://github.com/Mikael-Gustavsson/pathlatch#readme)
+- Reporting vulnerabilities: [SECURITY.md](https://github.com/Mikael-Gustavsson/pathlatch/blob/main/SECURITY.md)

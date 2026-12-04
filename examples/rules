@@ -1,0 +1,28 @@
+# Pathlatch rules file: what each identity may do.
+#
+# One section per identity, then one rule per line: a permission and a path.
+#
+#   read    open and list the file
+#   append  read, and add data at the end of an existing file
+#   write   read, create, overwrite and truncate
+#   deny    never, whatever other rules say
+#
+# Anything that matches no rule is denied. If several rules match, deny wins;
+# otherwise the strongest permission applies (write > append > read).
+#
+# Paths are absolute. In a path:
+#   *    matches any characters within one directory level
+#   ?    matches one character
+#   **   as a whole path segment matches any number of directory levels
+#
+# Rules apply to the real file after symlinks are followed. Check the result
+# with:  pathlatch check IDENTITY   and   pathlatch explain IDENTITY PATH
+
+[anna]
+read    /srv/data/public/**
+write   /srv/data/projects/*.md
+append  /srv/data/logs/*.log
+deny    /srv/data/projects/internal-*.md
+
+[anna-agent]
+read    /srv/data/projects/*.md

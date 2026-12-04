@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+      - name: vet
+        run: go vet ./...
+      - name: test (race detector)
+        run: go test -race -count=1 ./...
+      - name: fuzz glob matching (short)
+        run: |
+          go test ./internal/glob -run '^$' -fuzz FuzzMatchNoPanicNoDotDot -fuzztime 30s
+          go test ./internal/glob -run '^$' -fuzz FuzzLiteralMatchesOnlyItself -fuzztime 15s
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: build static binaries
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -o dist/pathlatch-linux-$arch ./cmd/pathlatch
+          done
