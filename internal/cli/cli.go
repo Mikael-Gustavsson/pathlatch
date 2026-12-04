@@ -44,6 +44,9 @@ var (
 	// checkCaseSensitive is replaced in tests, which cannot mount a
 	// case-insensitive filesystem.
 	checkCaseSensitive = fsguard.CheckCaseSensitive
+	// checkPermissions is replaced in tests, whose files belong to the
+	// user running them.
+	checkPermissions = config.CheckPermissions
 )
 
 const usage = `Pathlatch serves selected files over SFTP according to a rules file.
@@ -140,7 +143,8 @@ func printErr(w io.Writer, err error) {
 
 // newPolicy builds the policy for c, with Pathlatch's own files protected.
 func newPolicy(c *config.Config) *policy.Engine {
-	return policy.New(c.Rules).Protect(config.ProtectedPaths(c.Settings)...)
+	return policy.New(c.Rules).Protect(config.ProtectedPaths(c.Settings)...).
+		ProtectDirs(config.ProtectedDirs(c.Settings)...)
 }
 
 func load(s config.Settings, stderr io.Writer) (*config.Config, bool) {
@@ -291,6 +295,11 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 	for _, w := range append(c.Warnings, ruleWarnings(c)...) {
 		fmt.Fprintln(stderr, "warning:", w)
 	}
+	if err := checkPermissions(s); err != nil {
+		printErr(stderr, err)
+		fmt.Fprintln(stderr, "not starting: the configuration must not be writable by pathlatch, its group or others")
+		return 1
+	}
 	signer, created, err := config.LoadOrCreateHostKey(s.HostKeyFile)
 	if err != nil {
 		fmt.Fprintln(stderr, "error: host key:", err)
@@ -332,7 +341,11 @@ func serve(ctx context.Context, s config.Settings, stdout, stderr io.Writer) int
 
 	keys := c.Keys
 	reload := func(why string) {
-		nc, err := config.Load(s)
+		err := checkPermissions(s)
+		var nc *config.Config
+		if err == nil {
+			nc, err = config.Load(s)
+		}
 		var np *policy.Engine
 		if err == nil {
 			np = newPolicy(nc)

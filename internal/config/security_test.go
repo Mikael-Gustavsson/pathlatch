@@ -104,3 +104,72 @@ func TestFileStampSeesSameSizeEdit(t *testing.T) {
 		t.Error("stamp of an unchanged file differs")
 	}
 }
+
+// PL-07: the directories holding the configuration and the host key are
+// protected whole; the log file's directory is not.
+func TestProtectedDirs(t *testing.T) {
+	s := Settings{
+		File: "/etc/pathlatch/pathlatch.conf", KeysFile: "/etc/pathlatch/keys",
+		RulesFile: "/srv/rules/rules", HostKeyFile: "/var/lib/pathlatch/host",
+		LogFile: "/var/log/pathlatch/audit.log",
+	}
+	got := ProtectedDirs(s)
+	for _, want := range []string{"/etc/pathlatch", "/srv/rules", "/var/lib/pathlatch"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("%s not protected; got %v", want, got)
+		}
+	}
+	if slices.Contains(got, "/var/log/pathlatch") {
+		t.Errorf("log directory protected: %v", got)
+	}
+}
+
+// PL-07: Pathlatch refuses configuration files that it can write itself,
+// or that its group or others can write, and the same for their
+// directories: whoever controls them controls access.
+func TestCheckPermissions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write anything")
+	}
+	setup := func(t *testing.T, dirMode, fileMode os.FileMode) Settings {
+		dir := filepath.Join(t.TempDir(), "etc")
+		os.Mkdir(dir, 0o755)
+		s := Settings{File: filepath.Join(dir, "pathlatch.conf"), KeysFile: filepath.Join(dir, "keys"), RulesFile: filepath.Join(dir, "rules")}
+		for _, p := range []string{s.File, s.KeysFile, s.RulesFile} {
+			if err := os.WriteFile(p, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			os.Chmod(p, fileMode)
+		}
+		os.Chmod(dir, dirMode)
+		t.Cleanup(func() { os.Chmod(dir, 0o755) })
+		return s
+	}
+	if err := CheckPermissions(setup(t, 0o555, 0o444)); err != nil {
+		t.Errorf("read-only configuration refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name              string
+		dirMode, fileMode os.FileMode
+		want              string
+	}{
+		{"file writable by pathlatch", 0o555, 0o644, "pathlatch can write"},
+		{"file writable by group", 0o555, 0o464, "group or others can write"},
+		{"file writable by others", 0o555, 0o446, "group or others can write"},
+		{"directory writable by pathlatch", 0o755, 0o444, "pathlatch can write"},
+		{"directory writable by others", 0o557, 0o444, "group or others can write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckPermissions(setup(t, tc.dirMode, tc.fileMode))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want an error containing %q", err, tc.want)
+			}
+		})
+	}
+	// Without a settings file only keys and rules are checked.
+	s := setup(t, 0o555, 0o444)
+	s.File = ""
+	if err := CheckPermissions(s); err != nil {
+		t.Errorf("built-in settings: %v", err)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,15 +23,28 @@ import (
 	"github.com/Mikael-Gustavsson/pathlatch/internal/policy"
 )
 
+// fixture lays out a configuration as in production, in separate
+// directories under one temp dir:
+//
+//	etc/   pathlatch.conf, keys, rules  (protected whole)
+//	state/ host_key                     (protected whole)
+//	log/   audit.log                    (only the file is protected)
+//	data/  the served files
 type fixture struct {
-	dir, data, conf, rules string
-	signer                 ssh.Signer
+	dir, etc, data, conf, keys, rules, hostKey, log string
+	signer                                          ssh.Signer
 }
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	dir, _ := filepath.EvalSymlinks(t.TempDir())
-	f := &fixture{dir: dir, data: filepath.Join(dir, "data"), conf: filepath.Join(dir, "pathlatch.conf"), rules: filepath.Join(dir, "rules")}
+	etc := filepath.Join(dir, "etc")
+	f := &fixture{dir: dir, etc: etc, data: filepath.Join(dir, "data"),
+		conf: filepath.Join(etc, "pathlatch.conf"), keys: filepath.Join(etc, "keys"), rules: filepath.Join(etc, "rules"),
+		hostKey: filepath.Join(dir, "state", "host_key"), log: filepath.Join(dir, "log", "audit.log")}
+	for _, d := range []string{etc, filepath.Dir(f.log)} {
+		os.MkdirAll(d, 0o755)
+	}
 	for name, body := range map[string]string{
 		"public/a.txt":           "a",
 		"projects/plan.md":       "plan",
@@ -45,14 +59,14 @@ func newFixture(t *testing.T) *fixture {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	f.signer, _ = ssh.NewSignerFromKey(priv)
 	keyLine := "anna " + string(ssh.MarshalAuthorizedKey(f.signer.PublicKey()))
-	os.WriteFile(filepath.Join(dir, "keys"), []byte(keyLine), 0o644)
+	os.WriteFile(f.keys, []byte(keyLine), 0o644)
 	f.writeRules(t, `
 [anna]
 read   DATA/public/**
 write  DATA/projects/*.md
 deny   DATA/projects/internal-*.md
 `)
-	os.WriteFile(f.conf, []byte("listen = 127.0.0.1:0\nkeys_file = keys\nrules_file = rules\nhost_key_file = host_key\nlog_file = audit.log\n"), 0o644)
+	os.WriteFile(f.conf, []byte("listen = 127.0.0.1:0\nkeys_file = keys\nrules_file = rules\nhost_key_file = ../state/host_key\nlog_file = ../log/audit.log\n"), 0o644)
 	return f
 }
 
@@ -72,6 +86,9 @@ func (f *fixture) run(args ...string) (int, string, string) {
 func TestMain(m *testing.M) {
 	// Test binaries have no module information; see TestServeChecksDependencies.
 	checkDependencies = func() error { return nil }
+	// The fixture's files belong to the user running the tests, who can
+	// write them; see TestServeChecksPermissions.
+	checkPermissions = func(config.Settings) error { return nil }
 	os.Exit(m.Run())
 }
 
@@ -350,7 +367,7 @@ func TestServeAndReload(t *testing.T) {
 		t.Error("failed reload not reported")
 	}
 	// The audit log file gets the same entries as stdout.
-	b, _ := os.ReadFile(filepath.Join(f.dir, "audit.log"))
+	b, _ := os.ReadFile(f.log)
 	if !strings.Contains(string(b), `"event":"reload"`) {
 		t.Error("log file not written")
 	}
@@ -392,29 +409,75 @@ func TestCaseInsensitiveFilesystemChecked(t *testing.T) {
 	}
 }
 
-// PL-07: a rule that covers Pathlatch's own files still cannot reach them.
+// PL-07: a rule that covers Pathlatch's own files still cannot reach them,
+// nor anything else in the configuration and state directories; next to
+// the log file, other files stay reachable.
 func TestOwnFilesNeverReachable(t *testing.T) {
 	f := newFixture(t)
 	f.writeRules(t, "[anna]\nwrite "+f.dir+"/**\n")
-	if _, _, err := config.LoadOrCreateHostKey(filepath.Join(f.dir, "host_key")); err != nil {
+	if _, _, err := config.LoadOrCreateHostKey(f.hostKey); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(f.dir, "audit.log"), nil, 0o640)
+	os.WriteFile(f.log, nil, 0o640)
+	extra := map[string]bool{ // file -> reachable
+		filepath.Join(f.etc, "keys.bak"):                  false,
+		filepath.Join(f.etc, "sub", "x.txt"):              false,
+		filepath.Join(filepath.Dir(f.hostKey), "old_key"): false,
+		filepath.Join(filepath.Dir(f.log), "other.txt"):   true,
+	}
+	for p := range extra {
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("x"), 0o644)
+	}
 	code, out, errs := f.run("check", "anna")
 	if code != 0 {
 		t.Fatalf("code %d: %s", code, errs)
 	}
-	for _, own := range []string{"/keys", "/rules", "/pathlatch.conf", "/host_key", "/audit.log"} {
-		if strings.Contains(out, f.dir+own+"\n") {
+	for _, own := range []string{f.keys, f.rules, f.conf, f.hostKey, f.log} {
+		if strings.Contains(out, own+"\n") {
 			t.Errorf("check lists %s:\n%s", own, out)
+		}
+	}
+	for p, reachable := range extra {
+		if strings.Contains(out, p+"\n") != reachable {
+			t.Errorf("%s reachable: %v, want %v:\n%s", p, !reachable, reachable, out)
 		}
 	}
 	if !strings.Contains(out, f.data+"/public/a.txt") {
 		t.Errorf("check lost ordinary files:\n%s", out)
 	}
-	code, out, _ = f.run("explain", "anna", filepath.Join(f.dir, "keys"))
+	code, out, _ = f.run("explain", "anna", filepath.Join(f.etc, "keys.bak"))
 	if code != 0 || !strings.Contains(out, "never served") {
-		t.Errorf("explain keys file: code %d\n%s", code, out)
+		t.Errorf("explain file in the config directory: code %d\n%s", code, out)
+	}
+}
+
+// PL-07: serve refuses a configuration that pathlatch could change
+// itself, and a reload to one keeps the previous configuration.
+func TestServeChecksPermissions(t *testing.T) {
+	f := newFixture(t)
+	var bad atomic.Bool
+	checkPermissions = func(config.Settings) error {
+		if bad.Load() {
+			return errors.New("rules file " + f.rules + ": pathlatch can write it")
+		}
+		return nil
+	}
+	defer func() { checkPermissions = func(config.Settings) error { return nil } }()
+	bad.Store(true)
+	geteuid = func() int { return 1000 }
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if code, _, errs := run3(ctx, "serve", "-config", f.conf); code != 1 || !strings.Contains(errs, "pathlatch can write") {
+		t.Fatalf("serve with a writable configuration: code %d: %s", code, errs)
+	}
+	bad.Store(false)
+	s := startServe(t, f)
+	bad.Store(true)
+	f.writeRules(t, "[anna]\nread DATA/public/**\nread DATA/secret/**\n")
+	waitFor(t, "failed reload", func() bool { return strings.Contains(s.out.String(), `"event":"reload","result":"error"`) })
+	if s.canRead(f.data + "/secret/personal.csv") {
+		t.Error("rules from a writable configuration took effect on reload")
 	}
 }
 
@@ -430,7 +493,7 @@ func TestKeyRemovalAppliesDespiteErrors(t *testing.T) {
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	bob, _ := ssh.NewSignerFromKey(priv)
 	keys := "bob " + string(ssh.MarshalAuthorizedKey(bob.PublicKey())) + "carl not-a-key\n"
-	if err := os.WriteFile(filepath.Join(f.dir, "keys"), []byte(keys), 0o644); err != nil {
+	if err := os.WriteFile(f.keys, []byte(keys), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "failed reload", func() bool { return strings.Contains(s.out.String(), `"event":"reload","result":"error"`) })

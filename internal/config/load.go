@@ -11,10 +11,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"syscall"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 // Config is a fully loaded and validated configuration.
@@ -173,6 +175,73 @@ func ProtectedPaths(s Settings) []string {
 		}
 	}
 	return out
+}
+
+// ProtectedDirs returns the directories holding the settings, keys and
+// rules files and the host key, each both as configured and with symlinks
+// resolved. Everything in them is protected, not only the files named, so
+// that backups, editor files and keys generated next to them are never
+// served either. The log file's directory is not included: the log file
+// alone is protected (see ProtectedPaths).
+func ProtectedDirs(s Settings) []string {
+	var out []string
+	add := func(p string) {
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	for _, f := range []string{s.File, s.KeysFile, s.RulesFile, s.HostKeyFile} {
+		if f == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(f); err == nil {
+			f = abs
+		}
+		dir := filepath.Dir(filepath.Clean(f))
+		add(dir)
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			add(filepath.Clean(real))
+		}
+	}
+	return out
+}
+
+// CheckPermissions refuses a configuration that the service itself, or
+// its group or other users, could change: the settings, keys and rules
+// files and the directories holding them. Whoever can write them decides
+// who gets access, so they must belong to an administrator (normally root)
+// and be read-only for Pathlatch. Pathlatch checks with its effective
+// user and groups, as the kernel would on a write.
+func CheckPermissions(s Settings) error {
+	var errs []error
+	seen := map[string]bool{}
+	check := func(p, what string) {
+		if seen[p] {
+			return
+		}
+		seen[p] = true
+		fi, err := os.Stat(p)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s %s: %w", what, p, err))
+			return
+		}
+		switch {
+		case fi.Mode().Perm()&0o022 != 0:
+			errs = append(errs, fmt.Errorf("%s %s: group or others can write it (mode %v); run chmod go-w", what, p, fi.Mode().Perm()))
+		case unix.Faccessat(unix.AT_FDCWD, p, unix.W_OK, unix.AT_EACCESS) == nil:
+			errs = append(errs, fmt.Errorf("%s %s: pathlatch can write it; make it owned by root and read-only for pathlatch", what, p))
+		}
+	}
+	for _, f := range []struct{ path, what string }{
+		{s.File, "settings file"}, {s.KeysFile, "keys file"}, {s.RulesFile, "rules file"},
+	} {
+		if f.path == "" {
+			continue
+		}
+		check(f.path, f.what)
+		check(filepath.Dir(f.path), "directory of the "+f.what)
+	}
+	return errors.Join(errs...)
 }
 
 // OpenLogFile opens the audit log file for appending, creating it with mode

@@ -60,8 +60,9 @@ type Decision struct {
 // Engine evaluates rules. It is safe for concurrent use and immutable;
 // reloading the configuration means building a new Engine.
 type Engine struct {
-	rules     *config.Rules
-	protected map[string]bool
+	rules         *config.Rules
+	protected     map[string]bool
+	protectedDirs []string
 }
 
 // New builds an engine over parsed rules.
@@ -75,14 +76,43 @@ var protectedRule = &config.Rule{Perm: config.PermDeny}
 // given clean absolute paths, ahead of all rules. It is used for
 // Pathlatch's own files (config.ProtectedPaths).
 func (e *Engine) Protect(paths ...string) *Engine {
-	n := &Engine{rules: e.rules, protected: map[string]bool{}}
-	for p := range e.protected {
-		n.protected[p] = true
-	}
+	n := e.clone()
 	for _, p := range paths {
 		n.protected[p] = true
 	}
 	return n
+}
+
+// ProtectDirs returns an engine that also denies everything in the given
+// clean absolute directories, the directories themselves included, and
+// never shows them. It is used for the directories holding Pathlatch's
+// configuration and host key (config.ProtectedDirs).
+func (e *Engine) ProtectDirs(dirs ...string) *Engine {
+	n := e.clone()
+	n.protectedDirs = append(n.protectedDirs, dirs...)
+	return n
+}
+
+func (e *Engine) clone() *Engine {
+	n := &Engine{rules: e.rules, protected: map[string]bool{}, protectedDirs: append([]string(nil), e.protectedDirs...)}
+	for p := range e.protected {
+		n.protected[p] = true
+	}
+	return n
+}
+
+// isProtected reports whether path is a protected file or lies in a
+// protected directory.
+func (e *Engine) isProtected(path string) bool {
+	if e.protected[path] {
+		return true
+	}
+	for _, d := range e.protectedDirs {
+		if path == d || d == "/" || strings.HasPrefix(path, d+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // Effective returns the permission the identity has on path, and the rule
@@ -95,7 +125,7 @@ func (e *Engine) Effective(identity, path string) (config.Perm, *config.Rule) {
 	if e == nil || e.rules == nil {
 		return config.PermNone, nil
 	}
-	if e.protected[path] {
+	if e.isProtected(path) {
 		return config.PermDeny, protectedRule
 	}
 	best := config.PermNone
@@ -140,7 +170,7 @@ func (e *Engine) Check(identity, path string, op Op) Decision {
 // true when some grant could match a path below it and no deny rule of the
 // form ".../**" covers the whole directory.
 func (e *Engine) DirVisible(identity, dir string) bool {
-	if e == nil || e.rules == nil {
+	if e == nil || e.rules == nil || e.isProtected(dir) {
 		return false
 	}
 	rules := e.rules.ByIdentity[identity]
