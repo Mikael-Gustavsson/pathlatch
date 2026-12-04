@@ -72,6 +72,26 @@ func Clean(p string) string {
 	return path.Clean("/" + p)
 }
 
+// MaxPathLen is the longest client path accepted, in bytes: Linux's
+// PATH_MAX. Longer paths could never be opened anyway, and refusing them
+// first bounds the work the policy does for one request.
+const MaxPathLen = 4096
+
+// ErrPathTooLong is returned for client paths longer than MaxPathLen.
+var ErrPathTooLong = errors.New("path too long")
+
+// cleanChecked cleans p and refuses it if it is too long.
+func cleanChecked(p, op string) (string, error) {
+	if len(p) > MaxPathLen {
+		return "", &os.PathError{Op: op, Path: p[:64] + "...", Err: ErrPathTooLong}
+	}
+	clean := Clean(p)
+	if len(clean) > MaxPathLen {
+		return "", &os.PathError{Op: op, Path: clean[:64] + "...", Err: ErrPathTooLong}
+	}
+	return clean, nil
+}
+
 // resolve returns the real path of an existing file.
 func resolve(clean string) (string, error) {
 	real, err := filepath.EvalSymlinks(clean)
@@ -168,14 +188,41 @@ func statNoFollow(real string) (fs.FileInfo, error) {
 }
 
 // denyOrMissing hides the existence of files outside the rules: a path that
-// cannot be resolved is "not found" only if the identity could have read it.
+// cannot be resolved is "not found" only if the identity could have read it
+// at the place it would really be, after following every symlink on the way
+// there. Deciding on the unresolved path would let a symlink that points
+// out of the rules reveal which names exist at its target.
 func (g *Guard) denyOrMissing(id, clean, op string, resolveErr error) error {
 	if errors.Is(resolveErr, fs.ErrNotExist) {
-		if g.Policy().Check(id, clean, policy.OpRead).Allowed || g.Policy().DirVisible(id, clean) {
-			return fs.ErrNotExist
+		if real, ok := resolveMissing(clean); ok {
+			pol := g.Policy()
+			if pol.Check(id, real, policy.OpRead).Allowed || pol.DirVisible(id, real) {
+				return fs.ErrNotExist
+			}
 		}
 	}
 	return &DeniedError{Path: clean, Op: op, Decision: policy.Decision{Reason: "no rule matches"}}
+}
+
+// resolveMissing returns where the missing path clean would be: the real
+// path of its deepest existing ancestor joined with the missing rest. It
+// fails if that ancestor cannot be resolved, as with a dangling symlink, so
+// that whether a symlink's target exists is never revealed either.
+func resolveMissing(clean string) (string, bool) {
+	dir, rest := clean, ""
+	for dir != "/" {
+		parent, base := path.Split(dir)
+		rest = path.Join(base, rest)
+		dir = path.Clean(parent)
+		if _, err := os.Lstat(dir); err == nil {
+			break
+		}
+	}
+	real, err := resolve(dir)
+	if err != nil {
+		return "", false
+	}
+	return path.Join(real, rest), true
 }
 
 // Resolved describes the result of a successful check, for logging.
@@ -186,7 +233,10 @@ type Resolved struct {
 
 // OpenRead opens a regular file for reading.
 func (g *Guard) OpenRead(id, p string) (*os.File, Resolved, error) {
-	clean := Clean(p)
+	clean, err := cleanChecked(p, "read")
+	if err != nil {
+		return nil, Resolved{}, err
+	}
 	real, err := resolve(clean)
 	if err != nil {
 		return nil, Resolved{Real: clean}, g.denyOrMissing(id, clean, "read", err)
@@ -231,7 +281,10 @@ type Writer interface {
 // least append permission; with only append permission every write must
 // start exactly at the current end of the file.
 func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error) {
-	clean := Clean(p)
+	clean, err := cleanChecked(p, "write")
+	if err != nil {
+		return nil, Resolved{}, err
+	}
 	real, err := resolve(clean)
 	exists := err == nil
 	if err != nil {
@@ -265,7 +318,14 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 	if wf.Trunc {
 		flags |= unix.O_TRUNC
 	}
-	f, err := openNoFollow(real, flags, 0o644)
+	appendOnly := d.Granted != config.PermWrite
+	if appendOnly {
+		// The kernel places every write at the end of the file, so that
+		// two handles (or another process) appending at the same time can
+		// never overwrite each other's data.
+		flags |= unix.O_APPEND
+	}
+	f, err := openNoFollow(real, flags, NewFileMode)
 	if err != nil {
 		return nil, res, err
 	}
@@ -273,7 +333,7 @@ func (g *Guard) OpenWrite(id, p string, wf WriteFlags) (Writer, Resolved, error)
 		f.Close()
 		return nil, res, err
 	}
-	if d.Granted == config.PermWrite {
+	if !appendOnly {
 		return &plainWriter{f}, res, nil
 	}
 	return &appendWriter{f: f}, res, nil
@@ -293,7 +353,14 @@ func fileSize(f *os.File) (int64, error) {
 	return fi.Size(), nil
 }
 
+// NewFileMode is the mode of files created through SFTP: readable by the
+// service's group, not by other local users.
+const NewFileMode = 0o640
+
 // appendWriter accepts a write only if it starts at the current end of file.
+// The file is opened with O_APPEND, so the kernel decides where the data
+// goes: if another writer got there first, the data lands after theirs
+// instead of overwriting it.
 type appendWriter struct {
 	mu sync.Mutex
 	f  *os.File
@@ -313,7 +380,7 @@ func (w *appendWriter) WriteAt(p []byte, off int64) (int, error) {
 	if off != fi.Size() {
 		return 0, fmt.Errorf("%w (offset %d, size %d): %w", ErrNotAtEnd, off, fi.Size(), fs.ErrPermission)
 	}
-	return w.f.WriteAt(p, off)
+	return w.f.Write(p)
 }
 
 func (w *appendWriter) ReadAt(p []byte, off int64) (int, error) { return w.f.ReadAt(p, off) }
@@ -335,7 +402,10 @@ func requireRegular(f *os.File) error {
 // Stat returns information about a file the identity may read or a
 // directory it may see.
 func (g *Guard) Stat(id, p string) (fs.FileInfo, Resolved, error) {
-	clean := Clean(p)
+	clean, err := cleanChecked(p, "stat")
+	if err != nil {
+		return nil, Resolved{}, err
+	}
 	real, err := resolve(clean)
 	if err != nil {
 		return nil, Resolved{Real: clean}, g.denyOrMissing(id, clean, "stat", err)
@@ -376,7 +446,10 @@ func (g *Guard) checkVisible(id, real string, fi fs.FileInfo) (Resolved, error) 
 // readable files and directories that lead to allowed files. Symlinks are
 // shown as what they point to, and only if that target is allowed.
 func (g *Guard) List(id, p string) ([]fs.FileInfo, Resolved, error) {
-	clean := Clean(p)
+	clean, err := cleanChecked(p, "list")
+	if err != nil {
+		return nil, Resolved{}, err
+	}
 	real, err := resolve(clean)
 	if err != nil {
 		return nil, Resolved{Real: clean}, g.denyOrMissing(id, clean, "list", err)
@@ -451,7 +524,10 @@ func (g *Guard) SetTimes(id, p string, atime, mtime int64) (Resolved, error) {
 }
 
 func (g *Guard) openForMeta(id, p, op string) (*os.File, Resolved, error) {
-	clean := Clean(p)
+	clean, err := cleanChecked(p, op)
+	if err != nil {
+		return nil, Resolved{}, err
+	}
 	real, err := resolve(clean)
 	if err != nil {
 		return nil, Resolved{Real: clean}, g.denyOrMissing(id, clean, op, err)
